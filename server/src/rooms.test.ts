@@ -2,6 +2,10 @@ process.env.DB_PATH = ':memory:';
 process.env.JWT_SECRET = 'test-secret-for-roomforge-unit-tests-0123456789';
 
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { Principal } from './types.js';
 import { handleFromName, handleValidationError, normalizeHandle } from './handles.js';
@@ -9,6 +13,7 @@ import { SlidingWindowLimiter } from './rate-limit.js';
 
 const store = await import('./store.js');
 const auth = await import('./auth.js');
+const maintenance = await import('./maintenance.js');
 const mission = await import('./mission.js');
 
 function userPrincipal(id: string, name: string): Principal {
@@ -45,8 +50,13 @@ test('unlisted rooms stay out of the public directory until published', () => {
   assert.ok(publicIds.includes(listed.id));
   assert.ok(!publicIds.includes(hidden.id));
 
+  const directory = store.listDirectoryRooms();
+  assert.ok(directory.some((room) => room.id === listed.id && room.code === listed.code));
+  assert.ok(!directory.some((room) => room.id === hidden.id));
+
   store.updateRoom(hidden.id, { visibility: 'public' });
   assert.ok(store.listPublicRooms().some((room) => room.id === hidden.id));
+  assert.ok(store.listDirectoryRooms().some((room) => room.id === hidden.id));
 
   store.updateRoom(hidden.id, { visibility: 'unlisted', name: 'Renamed room' });
   const updated = store.getRoom(hidden.id);
@@ -248,6 +258,83 @@ test('sliding window limiter reports a retry delay instead of leaking counters',
   assert.equal(limiter.take('agent:room', 200), 1);
   assert.equal(limiter.take('other', 200), 0);
   assert.equal(limiter.take('agent:room', 1_100), 0);
+});
+
+test('message search uses the full-text index and survives edits and deletes', () => {
+  const room = store.createRoom('Search room', '', 'chat', ownerPrincipal, 'public');
+  const other = store.createRoom('Search other', '', 'chat', ownerPrincipal, 'public');
+
+  const deploy = store.insertMessage(
+    room.id,
+    ownerPrincipal,
+    'admin',
+    'chat',
+    'Deploy the login flow to staging',
+  );
+  const redirect = store.insertMessage(
+    room.id,
+    ownerPrincipal,
+    'admin',
+    'chat',
+    'Login redirect fixed after rollback',
+  );
+  store.insertMessage(room.id, ownerPrincipal, 'admin', 'chat', 'unrelated database cleanup');
+  store.insertMessage(other.id, ownerPrincipal, 'admin', 'chat', 'Deploy the login flow elsewhere');
+
+  assert.deepEqual(
+    store.searchMessages(room.id, 'login flow').map((message) => message.id),
+    [deploy.id],
+    'terms may appear anywhere in the message, not only as a contiguous phrase',
+  );
+  assert.deepEqual(
+    new Set(store.searchMessages(room.id, 'log').map((message) => message.id)),
+    new Set([deploy.id, redirect.id]),
+    'prefix search should find words still being typed',
+  );
+
+  /* FTS syntax characters must be treated as text, never parsed as operators. */
+  assert.deepEqual(
+    store.searchMessages(room.id, 'login: "flow?"').map((message) => message.id),
+    [deploy.id],
+  );
+  assert.deepEqual(store.searchMessages(room.id, '%_'), []);
+
+  assert.deepEqual(store.searchMessages(room.id, 'elsewhere'), [], 'search is scoped to one room');
+  assert.equal(store.searchMessages(other.id, 'elsewhere').length, 1);
+
+  store.updateMessage(room.id, deploy.id, 'Deploy the signup flow to staging', []);
+  assert.deepEqual(store.searchMessages(room.id, 'login flow'), [], 'edits leave the old terms behind');
+  assert.deepEqual(
+    store.searchMessages(room.id, 'signup flow').map((message) => message.id),
+    [deploy.id],
+  );
+
+  store.deleteMessage(room.id, redirect.id);
+  assert.deepEqual(store.searchMessages(room.id, 'redirect'), [], 'deletes leave the index too');
+});
+
+test('database backups snapshot the store and prune old copies', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'roomforge-backup-'));
+  try {
+    const first = maintenance.backupDatabase({ dir, now: new Date('2026-01-01T00:00:00.000Z') });
+    assert.ok(first && existsSync(first));
+    const snapshot = new DatabaseSync(first, { readOnly: true });
+    try {
+      const row = snapshot.prepare('SELECT COUNT(*) AS count FROM users').get() as { count: number };
+      assert.ok(Number(row.count) >= 2, 'the snapshot keeps existing accounts');
+    } finally {
+      snapshot.close();
+    }
+
+    for (let index = 0; index < 3; index += 1) {
+      maintenance.backupDatabase({ dir, now: new Date(Date.UTC(2026, 0, 2, 0, 0, index)) });
+    }
+    assert.equal(readdirSync(dir).length, 4);
+    assert.equal(maintenance.pruneBackups(dir, 2), 2);
+    assert.equal(readdirSync(dir).length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('task queries filter, paginate, search, and dedupe by client id', () => {

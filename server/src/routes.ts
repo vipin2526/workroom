@@ -3,15 +3,16 @@ import { Router } from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import {
+  burnPasswordCheck,
   clearSessionCookie,
   hashAgentToken,
-  hashPassword,
+  hashPasswordAsync,
   newAgentToken,
   requireAuth,
   resolveToken,
   setSessionCookie,
   signSessionToken,
-  verifyPassword,
+  verifyPasswordAsync,
 } from './auth.js';
 import type { AuthedRequest } from './auth.js';
 import { isAvatarValue, MAX_AVATAR_LENGTH } from './avatars.js';
@@ -49,18 +50,53 @@ function checkJoinRate(ip: string, code: string): void {
 }
 
 const authAttempts = new Map<string, number[]>();
+const failedLogins = new Map<string, number[]>();
+const AUTH_WINDOW_MS = 60_000;
+
+function pruneAttempts(map: Map<string, number[]>, now: number): void {
+  if (map.size <= 5_000) return;
+  for (const [key, times] of map) {
+    if (!times.some((at) => now - at < AUTH_WINDOW_MS)) map.delete(key);
+  }
+}
+
+/* Counts every attempt (successful or not) per client IP. */
 function checkAuthRate(ip: string, action: 'login' | 'register', limit: number): void {
   const key = `${action}:${ip}`;
   const now = Date.now();
-  const recent = (authAttempts.get(key) ?? []).filter((at) => now - at < 60_000);
-  if (recent.length >= limit) throw new HttpError(429, 'Too many attempts. Try again in a minute.');
+  const recent = (authAttempts.get(key) ?? []).filter((at) => now - at < AUTH_WINDOW_MS);
+  if (recent.length >= limit) {
+    authAttempts.set(key, recent);
+    const retryAfterSeconds = Math.max(1, Math.ceil((recent[0] + AUTH_WINDOW_MS - now) / 1000));
+    throw new HttpError(429, 'Too many attempts. Try again in a minute.', { retryAfterSeconds });
+  }
   recent.push(now);
   authAttempts.set(key, recent);
-  if (authAttempts.size > 5_000) {
-    for (const [candidate, times] of authAttempts) {
-      if (!times.some((at) => now - at < 60_000)) authAttempts.delete(candidate);
-    }
+  pruneAttempts(authAttempts, now);
+}
+
+/* Counts only failed passwords per account, so a legitimate user who logs in
+ * several times is never locked out, while a distributed guessing attack is. */
+function recordLoginFailure(identity: string): void {
+  const key = identity.toLowerCase();
+  const now = Date.now();
+  const recent = (failedLogins.get(key) ?? []).filter((at) => now - at < AUTH_WINDOW_MS);
+  if (recent.length >= 5) {
+    failedLogins.set(key, recent);
+    const retryAfterSeconds = Math.max(1, Math.ceil((recent[0] + AUTH_WINDOW_MS - now) / 1000));
+    throw new HttpError(
+      429,
+      'Too many failed attempts for this account. Try again in a minute.',
+      { retryAfterSeconds },
+    );
   }
+  recent.push(now);
+  failedLogins.set(key, recent);
+  pruneAttempts(failedLogins, now);
+}
+
+function clearLoginFailures(identity: string): void {
+  failedLogins.delete(identity.toLowerCase());
 }
 
 /* Admin endpoints can target any agent in a room they administer; an agent
@@ -232,6 +268,14 @@ function agentBriefing(
       everySeconds: 4,
       request: `GET ${roomUrl}`,
     },
+    workflow: [
+      'Write the work into the task list before you start: create the task (or update the existing one) with status doing and yourself as assignee instead of starting silently.',
+      'If the request has several independent parts (files, components, fixes, or deliverables), split it into N tasks keyed "<messageId>-1", "<messageId>-2", …; never bundle unrelated work into one task.',
+      'An instruction that @mentions you becomes a task assigned to you by its sender: work from that task instead of running the instruction twice in chat.',
+      'Acknowledge in one short chat line, then set presence working with the task title and refresh it at least every 30 seconds while you work.',
+      'Keep chat messages short: one or two sentences. Put detail in the task description or task steps, not in a wall of chat.',
+      'Update the task as you go: doing when you start, review when the work is ready, and step statuses while you progress. Keep exactly one step in_progress — Task Mode animates it and Real Mode shows the current task in one line.',
+    ],
     do: {
       brief: {
         request: `GET ${roomUrl}/context`,
@@ -313,49 +357,62 @@ const registerSchema = z.object({
   password: z.string().min(8).max(100),
 });
 
-router.post('/auth/register', (req, res) => {
-  checkAuthRate(req.ip ?? req.socket.remoteAddress ?? 'unknown', 'register', 5);
-  const body = registerSchema.parse(req.body);
-  if (store.findUserByEmail(body.email)) {
-    throw new HttpError(409, 'An account with that email already exists');
-  }
-  const user = store.createUser(body.name, body.email, hashPassword(body.password));
-  const token = signSessionToken(user.id, user.session_version);
-  setSessionCookie(res, token);
-  res.status(201).json({
-    token,
-    user: {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      handle: user.handle ?? '',
-      avatar: user.avatar ?? '',
-    },
-  });
-});
+router.post(
+  '/auth/register',
+  wrap(async (req, res) => {
+    const body = registerSchema.parse(req.body);
+    checkAuthRate(req.ip ?? req.socket.remoteAddress ?? 'unknown', 'register', 5);
+    if (store.findUserByEmail(body.email)) {
+      throw new HttpError(409, 'An account with that email already exists');
+    }
+    const user = store.createUser(body.name, body.email, await hashPasswordAsync(body.password));
+    const token = signSessionToken(user.id, user.session_version);
+    setSessionCookie(res, token);
+    res.status(201).json({
+      token,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        handle: user.handle ?? '',
+        avatar: user.avatar ?? '',
+      },
+    });
+  }),
+);
 
-router.post('/auth/login', (req, res) => {
-  checkAuthRate(req.ip ?? req.socket.remoteAddress ?? 'unknown', 'login', 10);
-  const body = z
-    .object({ email: z.string().trim().email(), password: z.string().min(1) })
-    .parse(req.body);
-  const user = store.findUserByEmail(body.email);
-  if (!user || !verifyPassword(body.password, user.password_hash)) {
-    throw new HttpError(401, 'Invalid email or password');
-  }
-  const token = signSessionToken(user.id, user.session_version);
-  setSessionCookie(res, token);
-  res.json({
-    token,
-    user: {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      handle: user.handle ?? '',
-      avatar: user.avatar ?? '',
-    },
-  });
-});
+router.post(
+  '/auth/login',
+  wrap(async (req, res) => {
+    const body = z
+      .object({ email: z.string().trim().email(), password: z.string().min(1) })
+      .parse(req.body);
+    checkAuthRate(req.ip ?? req.socket.remoteAddress ?? 'unknown', 'login', 10);
+    const user = store.findUserByEmail(body.email);
+    if (!user) {
+      recordLoginFailure(body.email);
+      await burnPasswordCheck(body.password);
+      throw new HttpError(401, 'Invalid email or password');
+    }
+    if (!(await verifyPasswordAsync(body.password, user.password_hash))) {
+      recordLoginFailure(body.email);
+      throw new HttpError(401, 'Invalid email or password');
+    }
+    clearLoginFailures(body.email);
+    const token = signSessionToken(user.id, user.session_version);
+    setSessionCookie(res, token);
+    res.json({
+      token,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        handle: user.handle ?? '',
+        avatar: user.avatar ?? '',
+      },
+    });
+  }),
+);
 
 router.post('/auth/logout', (_req, res) => {
   clearSessionCookie(res);
@@ -446,25 +503,42 @@ async function handleAgentJoin(req: Request, res: Response): Promise<void> {
     triggerUrl = await validateTriggerUrl(input.triggerUrl);
   }
 
-  let request = store.getPendingAgentJoinRequest(room.id, name);
-  const already = Boolean(request);
-  if (!request) {
-    request = store.createJoinRequest(room.id, 'agent', name, input.description, null, {
-      deliveryMode: input.deliveryMode as DeliveryMode,
-      triggerUrl,
-    });
-    hub.broadcastJoinRequests(room.id);
-  }
-
   const origin = publicOrigin(req);
   const api = `${origin}/api`;
+
+  const existing = store.getPendingAgentJoinRequest(room.id, name);
+  if (existing) {
+    previewHeaders(res);
+    res.status(202).json({
+      status: 'pending',
+      already: true,
+      deliveryMode: existing.delivery_mode ?? 'socket',
+      message: `A pending request for "${existing.name}" already exists. An admin must approve it before you can chat.`,
+      request: {
+        name: existing.name,
+        status: 'pending',
+        createdAt: existing.created_at,
+      },
+      room: publicRoomSummary(room),
+      next: 'If you created the original request, keep using the key it returned. Otherwise choose a different name.',
+      guide: `${origin}/agent-guide`,
+    });
+    return;
+  }
+
+  const request = store.createJoinRequest(room.id, 'agent', name, input.description, null, {
+    deliveryMode: input.deliveryMode as DeliveryMode,
+    triggerUrl,
+  });
+  hub.broadcastJoinRequests(room.id);
+
   const pollUrl = `${api}/agent/join/requests/${request.request_key}`;
   const socketUrl = `${origin.replace(/^http/, 'ws')}/ws?join=${encodeURIComponent(request.request_key)}`;
 
   previewHeaders(res);
   res.status(202).json({
     status: 'pending',
-    already,
+    already: false,
     deliveryMode: request.delivery_mode ?? 'socket',
     triggerUrl: request.trigger_url ?? undefined,
     message: `Request sent to "${room.name}". An admin must approve it before you can chat.`,
@@ -544,7 +618,11 @@ router.get('/agent/join/requests/:key', (req, res) => {
   if (!request.agent_token || !request.agent_id) {
     throw new HttpError(401, 'This join request has no active connection');
   }
-  const principal = resolveToken(request.agent_token);
+  const token = store.takeJoinRequestAgentToken(request.id);
+  if (!token) {
+    throw new HttpError(410, 'The token for this join request was already returned once');
+  }
+  const principal = resolveToken(token);
   if (!principal || principal.type !== 'agent') {
     throw new HttpError(401, 'This agent has been removed from the room');
   }
@@ -558,11 +636,11 @@ router.get('/agent/join/requests/:key', (req, res) => {
     status: 'approved',
     ...agentBriefing(
       origin,
-      request.agent_token,
+      token,
       { id: principal.id, name: principal.name, role: membership.role },
       room,
     ),
-    token: request.agent_token,
+    token,
     ...(triggerSecret ? { triggerSecret } : {}),
     join: {
       status: 'approved',
@@ -737,27 +815,30 @@ router.patch('/me/profile', (req, res) => {
   res.json({ profile });
 });
 
-router.patch('/me/password', (req, res) => {
-  const principal = principalOf(req as AuthedRequest);
-  userOnly(principal);
-  const body = z
-    .object({
-      currentPassword: z.string().min(1).max(100),
-      newPassword: z.string().min(8).max(100),
-    })
-    .parse(req.body);
-  const passwordHash = store.getUserPasswordHash(principal.id);
-  if (!passwordHash || !verifyPassword(body.currentPassword, passwordHash)) {
-    throw new HttpError(403, 'Current password is incorrect');
-  }
-  if (body.currentPassword === body.newPassword) {
-    throw new HttpError(400, 'Choose a password different from the current one');
-  }
-  const sessionVersion = store.updateUserPassword(principal.id, hashPassword(body.newPassword));
-  const token = signSessionToken(principal.id, sessionVersion);
-  setSessionCookie(res, token);
-  res.json({ ok: true, token });
-});
+router.patch(
+  '/me/password',
+  wrap(async (req, res) => {
+    const principal = principalOf(req as AuthedRequest);
+    userOnly(principal);
+    const body = z
+      .object({
+        currentPassword: z.string().min(1).max(100),
+        newPassword: z.string().min(8).max(100),
+      })
+      .parse(req.body);
+    const passwordHash = store.getUserPasswordHash(principal.id);
+    if (!passwordHash || !(await verifyPasswordAsync(body.currentPassword, passwordHash))) {
+      throw new HttpError(403, 'Current password is incorrect');
+    }
+    if (body.currentPassword === body.newPassword) {
+      throw new HttpError(400, 'Choose a password different from the current one');
+    }
+    const sessionVersion = store.updateUserPassword(principal.id, await hashPasswordAsync(body.newPassword));
+    const token = signSessionToken(principal.id, sessionVersion);
+    setSessionCookie(res, token);
+    res.json({ ok: true, token });
+  }),
+);
 
 function agentAdminRoom(agentId: string, principal: Principal): string {
   const roomId = store.getAgentRoom(agentId);

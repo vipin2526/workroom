@@ -21,7 +21,7 @@ import net from 'node:net';
 
 const WebSocket = (await import('file:///C:/Users/balra/Desktop/roomforge/node_modules/ws/index.js')).default;
 
-const WEB_ORIGIN = 'http://localhost:5173';
+const WEB_ORIGIN = process.env.WEB_ORIGIN ?? 'http://localhost:3000';
 const CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const QA_EMAIL = 'qa.realmode+3011@example.com';
 const QA_PASSWORD = 'QaPassword!2026';
@@ -460,15 +460,32 @@ async function runAttempt(attempt) {
     harness.check('Real Mode entered with 3D renderer', true, '.rm-canvas-3d canvas mounted');
 
     await sleep(4000);
-    const meshCount = await harness.evaluate(`(() => {
-      let count = 0;
+    const sceneStats = await harness.evaluate(`(() => {
+      let meshes = 0;
       window.__rfScene.traverse((object) => {
-        if (object.isMesh) count += 1;
+        if (object.isMesh) meshes += 1;
       });
-      return count;
+      const renderer = window.__rfRenderer;
+      return {
+        meshes,
+        calls: renderer ? renderer.info.render.calls : -1,
+        triangles: renderer ? renderer.info.render.triangles : -1,
+      };
     })()`);
-    harness.meshCount = meshCount;
-    harness.check('3D prop/avatar mesh library', meshCount >= 100, `${meshCount} meshes in __rfScene`);
+    harness.meshCount = sceneStats.meshes;
+    harness.drawCalls = sceneStats.calls;
+    // Static scenery is baked into merged meshes, so the scene stays small
+    // while still containing the whole lobby.
+    harness.check(
+      'baked 3D scene stays batched',
+      sceneStats.meshes > 0 && sceneStats.meshes <= 160,
+      `${sceneStats.meshes} meshes`,
+    );
+    harness.check(
+      'draw calls under budget',
+      sceneStats.calls > 0 && sceneStats.calls <= 250,
+      `${sceneStats.calls} draw calls, ${sceneStats.triangles} triangles`,
+    );
 
     const labelInfo = await harness.evaluate(`(() => {
       const layer = document.querySelector('.rm-canvas-3d ~ .rm-3d-labels')
@@ -581,6 +598,7 @@ function printSummary(outcome) {
     console.log(`FPS: ${harness.fps.fps.toFixed(1)} (${harness.fps.frames} frames / ${Math.round(harness.fps.elapsedMs)} ms)`);
   }
   if (harness.meshCount != null) console.log(`Mesh count: ${harness.meshCount}`);
+  if (harness.drawCalls != null) console.log(`Draw calls: ${harness.drawCalls}`);
   if (harness.labelInfo) {
     const labelText = harness.labelInfo.exists
       ? harness.labelInfo.labels.join(' | ') || '(no non-empty labels)'

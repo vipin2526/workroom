@@ -11,7 +11,7 @@ import type {
   RoomState,
   TriggerTestResult,
 } from '../lib/types';
-import { initial, presenceMeta, roleMeta } from '../lib/format';
+import { initial, presenceMeta, roleMeta, timeAgo } from '../lib/format';
 import { profilePath } from '../lib/profile';
 import { Avatar } from './Avatar';
 import { LinkifyText } from './LinkifyText';
@@ -70,6 +70,12 @@ export function PeoplePanel({
   const [rotatedKey, setRotatedKey] = useState<{ agentId: string; token: string } | null>(null);
   const [rotatingKey, setRotatingKey] = useState<string | null>(null);
   const [profileAgent, setProfileAgent] = useState<Member | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (openFormNonce === undefined || !isAdmin) return;
@@ -79,6 +85,24 @@ export function PeoplePanel({
 
   const pendingRequests = state.joinRequests ?? [];
   const presenceById = new Map(state.presence.map((entry) => [`${entry.type}:${entry.id}`, entry]));
+  const waitingByAgent = new Map<string, { askedAt: string; seq: number }>();
+  {
+    const lastAgentSeq = new Map<string, number>();
+    for (const message of state.messages) {
+      if (message.senderType === 'agent') {
+        lastAgentSeq.set(message.senderId, Math.max(lastAgentSeq.get(message.senderId) ?? 0, message.seq));
+      }
+    }
+    for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+      const message = state.messages[index];
+      if (message.senderType === 'agent') continue;
+      for (const mention of message.mentions ?? []) {
+        if (mention.type !== 'agent' || waitingByAgent.has(mention.id)) continue;
+        if ((lastAgentSeq.get(mention.id) ?? 0) > message.seq) continue;
+        waitingByAgent.set(mention.id, { askedAt: message.createdAt, seq: message.seq });
+      }
+    }
+  }
   const roomUrl = state.room.code
     ? `${window.location.origin}/room/${state.room.code}`
     : '';
@@ -364,6 +388,13 @@ export function PeoplePanel({
           const mode = presence?.deliveryMode ?? 'socket';
           const meta = presence ? presenceMeta[presence.status] : null;
           const testResult = testResults[member.id];
+          const working = presence?.status === 'working' || presence?.status === 'reviewing';
+          const seenAt = presence?.lastSeen ? Date.parse(presence.lastSeen) : NaN;
+          const quietMs = working && Number.isFinite(seenAt) ? Math.max(0, now - seenAt) : 0;
+          const stale = working && quietMs > 120_000;
+          const waiting = member.type === 'agent' ? waitingByAgent.get(member.id) : undefined;
+          const waitingSince = waiting ? Date.parse(waiting.askedAt) : NaN;
+          const waitingMs = Number.isFinite(waitingSince) ? Math.max(0, now - waitingSince) : 0;
           return (
             <div className="member-block" key={`${member.type}-${member.id}`}>
               <div className="member-row">
@@ -419,6 +450,30 @@ export function PeoplePanel({
                     />
                     {meta ? ` · ${meta.label}` : ''}
                   </div>
+                  {working ? (
+                    <div className={`member-work${stale ? ' stale' : ''}`}>
+                      <span className="member-work-activity" title={presence?.activity || undefined}>
+                        {presence?.activity || meta?.label || 'Working'}
+                      </span>
+                      {presence?.lastSeen ? (
+                        <span className="member-work-age">
+                          updated {timeAgo(presence.lastSeen)}
+                        </span>
+                      ) : null}
+                      {stale ? (
+                        <span className="member-work-stale">
+                          quiet for {Math.max(1, Math.floor(quietMs / 60_000))}m — may be stuck
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : waiting ? (
+                    <div className={`member-work${waitingMs > 120_000 ? ' stale' : ''}`}>
+                      <span className="member-work-activity">asked {timeAgo(waiting.askedAt)}</span>
+                      <span className={waitingMs > 120_000 ? 'member-work-stale' : 'member-work-age'}>
+                        no reply yet
+                      </span>
+                    </div>
+                  ) : null}
                 </div>
                 {isAdmin && !isMe ? (
                   <div className="member-actions">

@@ -27,6 +27,33 @@ export function verifyPassword(password: string, hash: string): boolean {
   return bcrypt.compareSync(password, hash);
 }
 
+/* Async variants matter on the request path: bcryptjs yields between rounds,
+ * so a burst of logins cannot freeze WebSocket heartbeats or other requests.
+ * The sync versions stay for migrations and unit tests. */
+export function hashPasswordAsync(password: string): Promise<string> {
+  return bcrypt.hash(password, 10);
+}
+
+export async function verifyPasswordAsync(password: string, hash: string): Promise<boolean> {
+  try {
+    return await bcrypt.compare(password, hash);
+  } catch {
+    return false;
+  }
+}
+
+/* Comparing against a fixed hash when the account does not exist keeps failed
+ * logins roughly constant-time, so an attacker cannot enumerate emails. */
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(`roomforge-${crypto.randomBytes(16).toString('hex')}`, 10);
+
+export async function burnPasswordCheck(password: string): Promise<void> {
+  try {
+    await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+  } catch {
+    /* a malformed password cannot reveal anything */
+  }
+}
+
 export function signSessionToken(userId: string, sessionVersion = 0): string {
   return jwt.sign({ ver: sessionVersion }, SECRET, { subject: userId, expiresIn: '7d' });
 }

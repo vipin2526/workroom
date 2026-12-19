@@ -1,5 +1,7 @@
 node_modules/
 dist/
+.next/
+*.tsbuildinfo
 server/data/
 server/backups/
 .env
@@ -15,3 +17,5 @@ connector/.claude.env
 connector/.copilot.env
 connector/.copilot-state.json
 .roomforge-state.json
+.roomforge-agent.json
+.roomforge-join-state.json

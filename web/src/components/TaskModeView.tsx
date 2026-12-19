@@ -302,7 +302,7 @@ function AntigravityTaskBlock({
   }
 
   const hasMetaLine = Boolean(
-    task.description || pathSummary || task.branch || task.repoName || showAssignee,
+    task.description || pathSummary || task.branch || task.repoName || showAssignee || task.createdByName,
   );
 
   return (
@@ -375,6 +375,9 @@ function AntigravityTaskBlock({
         <>
           <div className="ag-task-top">
             <div className="ag-task-title-wrap">
+              {task.status === 'doing' ? (
+                <span className="ag-task-spinner" role="status" aria-label="Task in progress" />
+              ) : null}
               <h4
                 className={`ag-task-title ${canManage && !isViewer ? 'editable' : ''}`}
                 title={canManage && !isViewer ? 'Double-click to edit task' : undefined}
@@ -463,6 +466,11 @@ function AntigravityTaskBlock({
                   ) : (
                     <span className="ag-chip-mini">Unassigned</span>
                   )
+                ) : null}
+                {task.createdByName ? (
+                  <span className="ag-chip-mini" title={`Assigned by ${task.createdByName}`}>
+                    by {task.createdByName}
+                  </span>
                 ) : null}
                 {task.repoName ? (
                   <span className="ag-chip-mini">
@@ -793,6 +801,12 @@ export function TaskModeView({
   const [collapsedAgents, setCollapsedAgents] = useState<Record<string, boolean>>({});
   const [expandedOffline, setExpandedOffline] = useState<Record<string, boolean>>({});
   const [expandedDoneAgents, setExpandedDoneAgents] = useState<Record<string, boolean>>({});
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (newTaskNonce) setShowForm(true);
@@ -972,6 +986,10 @@ export function TaskModeView({
       openAgentTasks,
       presence?.activity || agent.headline || pMeta.label,
     );
+    const seenAt = presence?.lastSeen ? Date.parse(presence.lastSeen) : NaN;
+    const working = pStatus === 'working' || pStatus === 'reviewing';
+    const quietMs = working && Number.isFinite(seenAt) ? Math.max(0, now - seenAt) : 0;
+    const stale = working && quietMs > 120_000;
     const hasRunning = openAgentTasks.some((t) => t.status === 'doing');
 
     return (
@@ -998,7 +1016,19 @@ export function TaskModeView({
               {openAgentTasks.length > 0 ? (
                 <span className="ag-count-pill">{openAgentTasks.length}</span>
               ) : null}
-              <small>{subtitle}</small>
+              <small>
+                {subtitle}
+                {working && presence?.lastSeen ? (
+                  stale ? (
+                    <span className="ag-heartbeat stale">
+                      {' '}
+                      · quiet for {Math.max(1, Math.floor(quietMs / 60_000))}m — may be stuck
+                    </span>
+                  ) : (
+                    <span className="ag-heartbeat"> · updated {timeAgo(presence.lastSeen)}</span>
+                  )
+                ) : null}
+              </small>
             </div>
           </button>
 

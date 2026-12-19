@@ -46,6 +46,7 @@ interface RoomViewProps {
   socket: WebSocket | null;
   navOpen: boolean;
   onOpenNav: () => void;
+  onOpenProfile: () => void;
   onOpenMemberProfile: (type: PrincipalType, id: string) => void;
   panelRequest: WorkspacePanelRequest | null;
   lastRealWave?: RealWaveEvent | null;
@@ -113,6 +114,7 @@ export function RoomView({
   socket,
   navOpen,
   onOpenNav,
+  onOpenProfile,
   onOpenMemberProfile,
   panelRequest,
 }: RoomViewProps) {
@@ -372,6 +374,21 @@ export function RoomView({
             <PanelsIcon size={14} />
             <span className="workspace-label">Workspace</span>
             {pendingCount > 0 ? <span className="info-alert-dot" aria-hidden="true" /> : null}
+          </button>
+          <button
+            type="button"
+            className="icon-btn room-profile-btn"
+            aria-label="Profile settings"
+            title="Profile settings"
+            onClick={onOpenProfile}
+          >
+            <Avatar
+              name={state.me.name}
+              type="user"
+              avatar={state.me.avatar}
+              iconSize={14}
+              className="room-profile-avatar"
+            />
           </button>
         </div>
       </header>

@@ -71,9 +71,11 @@ async function waitFor<T>(
 async function startServer(
   dbPath: string,
   extraEnv: Record<string, string> = {},
+  entry = 'src/index.ts',
+  ipc = false,
 ): Promise<TestServer> {
   const port = await freePort();
-  const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+  const child = spawn(process.execPath, ['--import', 'tsx', entry], {
     cwd: serverDir,
     env: {
       ...process.env,
@@ -88,7 +90,7 @@ async function startServer(
       MAINTENANCE_INTERVAL_MS: '500',
       ...extraEnv,
     },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ipc ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'],
   });
 
   let log = '';
@@ -658,11 +660,11 @@ test('task queries filter and idempotent creates return the original task', asyn
   assert.equal(removed.status, 200, 'an admin can delete any task');
 });
 
-test('HTTP message posts share the agent rate limit', async () => {
+test('agents can post without a message rate limit', async () => {
   const created = await api(server.base, '/rooms', {
     method: 'POST',
     token: adminToken,
-    body: { name: `Rate room ${RUN_ID}`, mode: 'chat' },
+    body: { name: `Unlimited room ${RUN_ID}`, mode: 'chat' },
   });
   assert.equal(created.status, 201);
   const rateRoomId = created.body.room.id;
@@ -670,37 +672,87 @@ test('HTTP message posts share the agent rate limit', async () => {
   const agent = await api(server.base, `/rooms/${rateRoomId}/agents`, {
     method: 'POST',
     token: adminToken,
-    body: { name: 'RateBot', role: 'member' },
+    body: { name: 'UnlimitedBot', role: 'member' },
   });
   assert.equal(agent.status, 201);
 
-  for (let index = 0; index < 20; index += 1) {
+  for (let index = 0; index < 30; index += 1) {
     const agentPost = await api(server.base, `/rooms/${rateRoomId}/messages`, {
       method: 'POST',
       token: agent.body.token,
-      body: { content: `step ${index}`, clientMessageId: `rate-${RUN_ID}-${index}` },
+      body: { content: `step ${index}`, clientMessageId: `unlimited-${RUN_ID}-${index}` },
     });
     assert.equal(agentPost.status, 201, JSON.stringify(agentPost.body));
-
-    const humanPost = await api(server.base, `/rooms/${rateRoomId}/messages`, {
-      method: 'POST',
-      token: adminToken,
-      body: { content: `ack ${index}` },
-    });
-    assert.equal(humanPost.status, 201);
   }
 
-  const limited = await api(server.base, `/rooms/${rateRoomId}/messages`, {
-    method: 'POST',
-    token: agent.body.token,
-    body: { content: 'one too many' },
-  });
-  assert.equal(limited.status, 429);
-  assert.equal(limited.body.error, 'rate_limited');
-  const retryAfter = Number(limited.headers.get('retry-after'));
-  assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= 60);
-
   const removed = await api(server.base, `/rooms/${rateRoomId}`, {
+    method: 'DELETE',
+    token: adminToken,
+  });
+  assert.equal(removed.status, 200);
+});
+
+test('an instruction that mentions an agent creates a task assigned by the sender', async () => {
+  const created = await api(server.base, '/rooms', {
+    method: 'POST',
+    token: adminToken,
+    body: { name: `Instruction room ${RUN_ID}`, mode: 'chat' },
+  });
+  assert.equal(created.status, 201);
+  const instructionRoomId = created.body.room.id;
+
+  const agent = await api(server.base, `/rooms/${instructionRoomId}/agents`, {
+    method: 'POST',
+    token: adminToken,
+    body: { name: 'TaskBot', role: 'member' },
+  });
+  assert.equal(agent.status, 201);
+
+  const clientMessageId = `instr-task-${RUN_ID}`;
+  const posted = await api(server.base, `/rooms/${instructionRoomId}/messages`, {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      kind: 'instruction',
+      content: '@TaskBot please audit the login flow',
+      clientMessageId,
+    },
+  });
+  assert.equal(posted.status, 201);
+  assert.ok(
+    posted.body.mentions.some(
+      (mention: { type: string; id: string }) =>
+        mention.type === 'agent' && mention.id === agent.body.agent.id,
+    ),
+    'the instruction mentions the agent',
+  );
+
+  const replay = await api(server.base, `/rooms/${instructionRoomId}/messages`, {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      kind: 'instruction',
+      content: '@TaskBot please audit the login flow',
+      clientMessageId,
+    },
+  });
+  assert.equal(replay.status, 200, 'a retried instruction is idempotent');
+
+  const tasks = await api(server.base, `/rooms/${instructionRoomId}/tasks?limit=100`, {
+    token: adminToken,
+  });
+  const assigned = tasks.body.tasks.filter(
+    (task: { assigneeId: string | null }) => task.assigneeId === agent.body.agent.id,
+  );
+  assert.equal(assigned.length, 1, 'the retry does not create a second task');
+  const task = assigned[0];
+  assert.equal(task.status, 'todo');
+  assert.equal(task.createdByName, 'Admin');
+  assert.equal(task.assigneeName, 'TaskBot');
+  assert.equal(task.title, 'please audit the login flow');
+  assert.match(task.clientTaskId, /^instr-/);
+
+  const removed = await api(server.base, `/rooms/${instructionRoomId}`, {
     method: 'DELETE',
     token: adminToken,
   });
@@ -834,10 +886,23 @@ test('public room directory exposes member avatar previews', async () => {
   await createAgent({ name: 'DirectoryBotOne', role: 'viewer' });
   await createAgent({ name: 'DirectoryBotTwo', role: 'viewer' });
 
+  const hidden = await api(server.base, '/rooms', {
+    method: 'POST',
+    token: adminToken,
+    body: { name: 'Unlisted directory room', topic: 'private', mode: 'chat', visibility: 'unlisted' },
+  });
+  assert.equal(hidden.status, 201);
+  assert.ok(hidden.body.room.code);
+
   const listed = await api(server.base, '/rooms/public');
   assert.equal(listed.status, 200);
   const room = listed.body.rooms.find((entry: any) => entry.code === roomCode);
   assert.ok(room, 'the public room is listed');
+  assert.equal(room.code, roomCode);
+  assert.ok(
+    !listed.body.rooms.some((entry: any) => entry.id === hidden.body.room.id),
+    'unlisted rooms must not appear in the public directory',
+  );
   assert.ok(room.memberCount >= 5);
   assert.equal(room.memberPreviews.length, 4);
   for (const preview of room.memberPreviews) {
@@ -859,6 +924,15 @@ test('agent join over REST polling and admin approval', async () => {
   assert.equal(join.body.status, 'pending');
   const key = join.body.request.key as string;
   assert.ok(key);
+
+  const duplicate = await api(server.base, `/agent/join/${roomCode}`, {
+    method: 'POST',
+    body: { name: 'JoinBot', description: 'polling agent', deliveryMode: 'socket' },
+  });
+  assert.equal(duplicate.status, 202);
+  assert.equal(duplicate.body.already, true);
+  assert.equal(duplicate.body.request?.key, undefined);
+  assert.ok(!JSON.stringify(duplicate.body).includes(key), 'a duplicate join must not echo the existing key');
 
   const pending = await api(server.base, `/agent/join/requests/${key}`);
   assert.equal(pending.status, 200);
@@ -899,6 +973,10 @@ test('agent join over REST polling and admin approval', async () => {
   assert.equal(approved.body.status, 'approved');
   assert.equal(approved.body.token, agentToken);
   assert.equal(approved.body.room.id, roomId);
+
+  const consumed = await api(server.base, `/agent/join/requests/${key}`);
+  assert.equal(consumed.status, 410);
+  assert.equal(consumed.body.token, undefined);
 });
 
 test('agent join socket is promoted on approval', async () => {
@@ -1121,6 +1199,10 @@ test('metrics expose trigger queue health', async () => {
   assert.equal(metrics.status, 200);
   assert.equal(metrics.body.ok, true);
   assert.ok(metrics.body.requests.total > 0);
+  assert.equal(typeof metrics.body.requests.slow, 'number');
+  assert.ok(Array.isArray(metrics.body.requests.routes), 'per-route latency should be exposed');
+  assert.ok(metrics.body.requests.routes.length > 0);
+  assert.equal(typeof metrics.body.requests.routes[0].avgMs, 'number');
   assert.equal(typeof metrics.body.memoryRssMb, 'number');
   assert.ok(metrics.body.trigger, 'trigger stats should be present');
   assert.ok(metrics.body.trigger.delivered24h >= 1);
@@ -1922,10 +2004,59 @@ test('login attempts are rate limited', async () => {
   assert.equal(limited, true, 'repeated failed logins should be rate limited');
 });
 
-test('SIGTERM shuts the server down cleanly', { skip: process.platform === 'win32' }, async () => {
-  const second = await startServer(join(tempDir, 'shutdown.db'));
+test('real mode positions only reach sockets that entered Real Mode', async () => {
+  const agent = await createAgent({ name: `real-${run()}`, role: 'member' });
+  const agentBox = await openWsWithInbox(`ws://127.0.0.1:${server.port}/ws?token=${agent.token}`);
+  await agentBox.inbox.waitFor('ready');
+  await agentBox.inbox.waitFor('room.state');
+
+  const adminBox = await openWsWithInbox(`ws://127.0.0.1:${server.port}/ws?token=${adminToken}`);
+  await adminBox.inbox.waitFor('ready');
+  adminBox.ws.send(JSON.stringify({ type: 'room.join', roomId }));
+  await adminBox.inbox.waitFor('room.state');
+
   try {
-    second.child.kill('SIGTERM');
+    adminBox.ws.send(
+      JSON.stringify({ type: 'real.move', roomId, x: 12.5, y: 8, dir: 'right', zone: 'lobby' }),
+    );
+    const echo = await adminBox.inbox.waitFor('real.updated');
+    assert.equal(echo.position.x, 12.5);
+
+    await sleep(300);
+    assert.equal(
+      agentBox.inbox.messages.filter((message) => message.type === 'real.updated').length,
+      0,
+      'a chat-only socket should not receive Real Mode positions',
+    );
+
+    agentBox.ws.send(JSON.stringify({ type: 'real.enter' }));
+    const snapshot = await agentBox.inbox.waitFor('real.positions');
+    assert.ok(snapshot.positions.some((position: any) => position.id === agent.agent.id));
+
+    adminBox.ws.send(
+      JSON.stringify({ type: 'real.move', roomId, x: 13, y: 8, dir: 'right', zone: 'lobby' }),
+    );
+    const live = await agentBox.inbox.waitFor('real.updated');
+    assert.equal(live.position.x, 13);
+
+    agentBox.ws.send(JSON.stringify({ type: 'real.leave' }));
+    await sleep(200);
+    adminBox.ws.send(
+      JSON.stringify({ type: 'real.move', roomId, x: 14, y: 8, dir: 'right', zone: 'lobby' }),
+    );
+    await sleep(300);
+    const delivered = agentBox.inbox.messages.filter((message) => message.type === 'real.updated');
+    assert.equal(delivered.at(-1)?.position.x, 13, 'real.leave should stop position delivery');
+  } finally {
+    await closeWs(agentBox.ws);
+    await closeWs(adminBox.ws);
+  }
+});
+
+test('SIGTERM shuts the server down cleanly', async () => {
+  const second = await startServer(join(tempDir, 'shutdown.db'), {}, 'test/fixtures/sigterm-child.ts', true);
+  try {
+    second.child.send?.('SIGTERM');
     const result = await Promise.race([
       second.exit,
       sleep(10_000).then(() => {

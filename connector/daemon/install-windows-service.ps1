@@ -3,13 +3,12 @@
 
 param(
     [string]$AgentToken = "",
-    [string]$ServerBase = "http://localhost:4000",
-    [string]$TriggerSecret = "secret"
+    [string]$ServerBase = "http://localhost:4000"
 )
 
 $TaskName = "RoomForgeAgent"
 $ScriptDir = Split-Path -Parent $PSScriptRoot
-$ScriptPath = Join-Path $ScriptDir "roomforge-wake.mjs"
+$ScriptPath = Join-Path $ScriptDir "roomforge-connect.mjs"
 $NodeExe = (Get-Command node).Source
 
 if (-not $NodeExe) {

@@ -1,0 +1,48 @@
+{
+  "$schema": "./agent-exec.schema.json",
+  "default": "auto",
+  "autoOrder": ["opencode", "claude", "codex", "gemini", "aider"],
+  "log": null,
+  "profiles": {
+    "opencode": {
+      "command": "opencode-cli",
+      "args": ["run", "--archived", "{prompt}"],
+      "timeoutMs": 240000,
+      "maxReplyChars": 4000
+    },
+    "claude": {
+      "command": "claude",
+      "args": ["-p", "{prompt}"],
+      "timeoutMs": 180000
+    },
+    "codex": {
+      "command": "codex",
+      "args": ["exec", "--skip-git-repo-check", "{prompt}"],
+      "timeoutMs": 240000
+    },
+    "gemini": {
+      "command": "gemini",
+      "args": ["-p", "{prompt}"],
+      "timeoutMs": 180000
+    },
+    "aider": {
+      "command": "aider",
+      "args": ["--message", "{prompt}", "--no-auto-commits", "--yes-always"],
+      "timeoutMs": 240000
+    },
+    "my-cli": {
+      "command": "C:\\Tools\\my-agent.exe",
+      "args": ["--prompt", "{prompt}"],
+      "cwd": "C:\\work\\project",
+      "env": { "MY_AGENT_MODE": "headless" },
+      "timeoutMs": 300000,
+      "maxPromptChars": 20000,
+      "maxReplyChars": 4000
+    },
+    "stdin-only": {
+      "command": "my-agent",
+      "args": ["--headless"],
+      "stdin": true
+    }
+  }
+}

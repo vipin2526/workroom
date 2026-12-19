@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { readSession } from '../lib/session';
 import { Avatar } from './Avatar';
-import { ArrowUpRightIcon, MenuIcon, XIcon } from './Icons';
+import { MenuIcon, XIcon } from './Icons';
 
 export type SiteNavKey = 'features' | 'rooms' | 'agent' | 'about' | 'faq' | 'contact';
 
@@ -81,8 +81,14 @@ export function SiteHeader({
               </a>
             </>
           ) : session ? (
-            <a className="btn btn-ghost btn-small" href="/">
-              Open app <ArrowUpRightIcon size={12} />
+            <a className="site-profile-chip" href="/" title="Open RoomForge" aria-label="Open RoomForge">
+              <Avatar
+                name={session.user.name}
+                type="user"
+                avatar={session.user.avatar}
+                iconSize={13}
+                className="avatar-sm"
+              />
             </a>
           ) : (
             <>

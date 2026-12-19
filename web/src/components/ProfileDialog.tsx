@@ -20,6 +20,7 @@ interface ProfileDialogProps {
   onClose: () => void;
   onSaved: (profile: Profile) => void;
   onNotice: (message: string) => void;
+  onLogout?: () => void;
 }
 
 interface Draft {
@@ -52,7 +53,14 @@ function handleIsValid(handle: string): boolean {
   return /^[a-z0-9][a-z0-9_-]{1,28}[a-z0-9]$/.test(handle);
 }
 
-export function ProfileDialog({ mode, agentId, onClose, onSaved, onNotice }: ProfileDialogProps) {
+export function ProfileDialog({
+  mode,
+  agentId,
+  onClose,
+  onSaved,
+  onNotice,
+  onLogout,
+}: ProfileDialogProps) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [loading, setLoading] = useState(true);
@@ -539,6 +547,23 @@ export function ProfileDialog({ mode, agentId, onClose, onSaved, onNotice }: Pro
               >
                 {changingPassword ? 'Updating…' : 'Update password'}
               </button>
+            </div>
+          ) : null}
+
+          {!isAgent && onLogout ? (
+            <div className="profile-edit-section">
+              <span className="section-label">Session</span>
+              <div className="profile-signout-row">
+                <div>
+                  <strong>Sign out on this device</strong>
+                  <p className="profile-field-hint">
+                    You will need to sign in again to rejoin your rooms.
+                  </p>
+                </div>
+                <button type="button" className="btn btn-ghost btn-small" onClick={onLogout}>
+                  Sign out
+                </button>
+              </div>
             </div>
           ) : null}
 

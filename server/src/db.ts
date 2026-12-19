@@ -8,7 +8,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = resolve(here, '../data');
 mkdirSync(dataDir, { recursive: true });
 
-export const db = new DatabaseSync(process.env.DB_PATH ?? resolve(dataDir, 'roomforge.db'));
+export const dbFile = process.env.DB_PATH ?? resolve(dataDir, 'roomforge.db');
+export const db = new DatabaseSync(dbFile);
 
 db.exec(`
   PRAGMA journal_mode = WAL;
@@ -240,7 +241,8 @@ db.exec(`
     delivery_mode TEXT NOT NULL DEFAULT 'socket',
     trigger_url TEXT,
     trigger_secret_enc TEXT,
-    trigger_secret_returned INTEGER NOT NULL DEFAULT 0
+    trigger_secret_returned INTEGER NOT NULL DEFAULT 0,
+    agent_token_returned INTEGER NOT NULL DEFAULT 0
   );
 
   CREATE TABLE IF NOT EXISTS trigger_events (
@@ -295,6 +297,7 @@ addColumn('room_join_requests', 'delivery_mode', "TEXT NOT NULL DEFAULT 'socket'
 addColumn('room_join_requests', 'trigger_url', 'TEXT');
 addColumn('room_join_requests', 'trigger_secret_enc', 'TEXT');
 addColumn('room_join_requests', 'trigger_secret_returned', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('room_join_requests', 'agent_token_returned', 'INTEGER NOT NULL DEFAULT 0');
 addColumn('messages', 'seq', 'INTEGER');
 addColumn('messages', 'mentions', 'TEXT');
 addColumn('messages', 'client_message_id', 'TEXT');
@@ -387,6 +390,37 @@ db.exec(`
   CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_handle ON agents(handle COLLATE NOCASE)
     WHERE handle IS NOT NULL AND handle <> '';
 `);
+
+/* Full-text search over message content. The FTS index is an external-content
+ * table: it stores only terms, while the message text stays in `messages`.
+ * Triggers keep it in sync across inserts, edits, and deletes. */
+const hadMessageFts = Boolean(
+  db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'").get(),
+);
+db.exec(`
+  CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content,
+    content='messages',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+  );
+
+  CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+  END;
+
+  CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF content ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
+    INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+  END;
+`);
+
+/* First run on an existing database: index everything already stored. */
+if (!hadMessageFts) db.exec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')");
 
 /* Every room has a mission from the moment it exists, including rooms created
  * before the mission layer. A blank brief is itself a useful early signal: the

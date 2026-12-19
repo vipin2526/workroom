@@ -1127,22 +1127,58 @@ function drawAvatar(ctx: CanvasRenderingContext2D, avatar: RenderAvatar, nowMs: 
   ctx.textBaseline = 'middle';
   ctx.fillText(label, pillX + 14, pillY + pillH / 2 + 0.5);
 
-  // Agent active task step pill or speech/emote bubble
+  // Live one-line task status, then speech/emote above it.
+  const taskText =
+    isAgent && avatar.isLive && avatar.activeTask
+      ? (() => {
+          const task = avatar.activeTask!;
+          const idx = task.steps.findIndex((s) => s.status === 'in_progress');
+          const step = idx >= 0 ? task.steps[idx].title : '';
+          return step ? `Working: ${task.title} · ${step}` : `Working: ${task.title}`;
+        })()
+      : isAgent && avatar.status === 'working' && avatar.activity
+        ? avatar.activity
+        : null;
+
+  let stackTop = pillY;
+
+  if (taskText) {
+    const clipped = taskText.length > 42 ? `${taskText.slice(0, 40)}…` : taskText;
+    ctx.font = '500 9.5px Inter, system-ui, sans-serif';
+    const bw = ctx.measureText(clipped).width + 24;
+    const bh = 16;
+    const bx = cx - bw / 2;
+    const by = stackTop - 19;
+    ctx.fillStyle = 'rgba(13, 42, 40, 0.94)';
+    drawRoundedRect(ctx, bx, by, bw, bh, 5);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(94, 234, 212, 0.38)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Breathing dot so a working agent reads as live at a glance.
+    const phase = (Math.sin(performance.now() / 380) + 1) / 2;
+    ctx.globalAlpha = 0.3 + phase * 0.7;
+    ctx.fillStyle = '#3ddc97';
+    ctx.beginPath();
+    ctx.arc(bx + 9, by + bh / 2, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    ctx.fillStyle = '#d7fff5';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(clipped, bx + 15, by + bh / 2 + 0.5);
+    stackTop = by;
+  }
+
   const bubbleText = avatar.emote
     ? avatar.emote
     : avatar.typing
       ? '…'
       : avatar.recentSpeech
         ? avatar.recentSpeech
-        : isAgent && avatar.activeTask && avatar.activeTask.steps.length > 0
-          ? (() => {
-              const idx = avatar.activeTask.steps.findIndex((s) => s.status === 'in_progress');
-              const done = avatar.activeTask.steps.filter((s) => s.status === 'done').length;
-              return idx >= 0
-                ? `Step ${idx + 1}/${avatar.activeTask.steps.length}: ${avatar.activeTask.steps[idx].title}`
-                : `${done}/${avatar.activeTask.steps.length} steps`;
-            })()
-          : null;
+        : null;
 
   if (bubbleText) {
     const clipped = bubbleText.length > 34 ? `${bubbleText.slice(0, 32)}…` : bubbleText;
@@ -1150,7 +1186,7 @@ function drawAvatar(ctx: CanvasRenderingContext2D, avatar: RenderAvatar, nowMs: 
     const bw = ctx.measureText(clipped).width + 14;
     const bh = 16;
     const bx = cx - bw / 2;
-    const by = pillY - 19;
+    const by = stackTop - 19;
     ctx.fillStyle = avatar.emote ? 'rgba(30, 41, 59, 0.96)' : 'rgba(17, 25, 36, 0.94)';
     drawRoundedRect(ctx, bx, by, bw, bh, 5);
     ctx.fill();
@@ -1486,10 +1522,19 @@ export function RealModeView({
     [actions],
   );
 
-  // Sync initial spawn once when entering Real Mode
+  // Enter Real Mode once per mount. Reading these from effect deps would re-run
+  // on every render (they get a new identity whenever App re-renders), which
+  // re-broadcast the position on every incoming event and fed a send/echo loop.
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+  const syncPositionRef = useRef(syncPositionToServer);
+  syncPositionRef.current = syncPositionToServer;
+
   useEffect(() => {
-    syncPositionToServer(true);
-  }, [syncPositionToServer]);
+    actionsRef.current.enterRealMode();
+    syncPositionRef.current(true);
+    return () => actionsRef.current.leaveRealMode();
+  }, []);
 
   // Reset spatial volumes when leaving Real Mode
   useEffect(() => {
@@ -1630,8 +1675,6 @@ export function RealModeView({
   // the frame clock and produce a negative dt, moving avatars backwards).
   const buildAvatarsRef = useRef(buildAvatars);
   buildAvatarsRef.current = buildAvatars;
-  const syncPositionRef = useRef(syncPositionToServer);
-  syncPositionRef.current = syncPositionToServer;
 
   useEffect(() => {
     let rafId = 0;

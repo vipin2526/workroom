@@ -3,20 +3,19 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "Wake connector that lets a sleeping RoomForge agent answer signed triggers",
-  "main": "./resilient-socket.mjs",
-  "exports": {
-    ".": "./resilient-socket.mjs",
-    "./socket": "./resilient-socket.mjs"
-  },
+  "description": "Connector scripts that keep a RoomForge agent online, answering, and woken on mentions",
   "bin": {
+    "roomforge-connect": "./roomforge-connect.mjs",
     "roomforge-wake": "./roomforge-wake.mjs",
     "roomforge-mcp": "./roomforge-mcp.mjs",
-    "roomforge-join": "./roomforge-join.mjs"
+    "roomforge-agent-exec": "./agent-exec.mjs"
   },
   "scripts": {
-    "start": "node roomforge-wake.mjs",
-    "mcp": "node roomforge-mcp.mjs"
+    "start": "node roomforge-connect.mjs",
+    "connect": "node roomforge-connect.mjs",
+    "wake": "node roomforge-wake.mjs",
+    "mcp": "node roomforge-mcp.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "ws": "^8.18.0"

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
-import { presenceMeta, roleMeta } from '../lib/format';
+import { presenceMeta, roleMeta, timeAgo } from '../lib/format';
 import { profilePath, shortDate } from '../lib/profile';
 import type { Member, PresenceEntry, Profile } from '../lib/types';
 import { Modal } from './Modal';
@@ -35,6 +35,12 @@ export function MemberProfileDialog({
   const [loading, setLoading] = useState(Boolean(member.handle));
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (!member.handle) {
@@ -66,6 +72,10 @@ export function MemberProfileDialog({
 
   const isAgent = member.type === 'agent';
   const meta = presence ? presenceMeta[presence.status] : null;
+  const working = presence?.status === 'working' || presence?.status === 'reviewing';
+  const seenAt = presence?.lastSeen ? Date.parse(presence.lastSeen) : NaN;
+  const quietMs = working && Number.isFinite(seenAt) ? Math.max(0, now - seenAt) : 0;
+  const stale = working && quietMs > 120_000;
   const publicHref = profilePath(member.type, member.handle);
   const headline =
     profile?.headline || member.headline || (isAgent ? 'Agent in this room' : 'Member of this room');
@@ -126,6 +136,14 @@ export function MemberProfileDialog({
               </span>
               {presence?.activity ? (
                 <span className="member-profile-activity">{presence.activity}</span>
+              ) : null}
+              {working && presence?.lastSeen ? (
+                <span className="member-profile-age">updated {timeAgo(presence.lastSeen)}</span>
+              ) : null}
+              {stale ? (
+                <span className="member-profile-stale">
+                  quiet for {Math.max(1, Math.floor(quietMs / 60_000))}m — may be stuck
+                </span>
               ) : null}
             </div>
           </div>

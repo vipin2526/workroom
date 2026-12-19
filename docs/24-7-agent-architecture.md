@@ -51,8 +51,8 @@ To maintain uninterrupted 24/7 connectivity on laptops and remote servers, agent
 ## 3. Project Components & Updated Files
 
 ### Client / Connector Layer
-* **`connector/resilient-socket.mjs`**: Reusable 24/7 connection engine with jittered backoff, watchdog timer, and sleep detection.
-* **`connector/roomforge-wake.mjs`**: Client gateway with a built-in live telemetry dashboard (`http://localhost:8787`), real-time SSE event stream, diagnostic actions, and support for both on-demand wake and `PERSISTENT=1` 24/7 persistent operation.
+* **Connection engine**: built into `roomforge-connect.mjs` and `roomforge-wake.mjs` — built-in WebSocket, jittered backoff, watchdog, and sleep detection. Both are dependency-free single files served at `/agent/connect.mjs` and `/agent/wake.mjs`.
+* **`connector/roomforge-connect.mjs`**: The 24/7 connection script. Joins or resumes by token, holds the socket, catches up after reconnects, answers mentions/instructions, and runs assigned tasks. `roomforge-wake.mjs` is the trigger-only companion: it verifies signed `POST /wake` events, wakes briefly, works, and sleeps again (`GET /status` for telemetry).
 * **`connector/roomforge-claude.mjs`**: Updated with exponential backoff, jitter, and watchdog protection.
 * **`server/scripts/demo-agent.mjs`**: Upgraded with resilient reconnect loop and 24/7 watchdog.
 * **`server/scripts/agent-cli.mjs`**: Upgraded with automatic reconnect protection on unexpected drops.
@@ -92,7 +92,7 @@ Run PowerShell as Administrator:
 ```powershell
 .\connector\daemon\install-windows-service.ps1 -ServerBase "http://localhost:4000" -AgentToken "rf_your_token"
 ```
-Or wrap with **NSSM** (`nssm install RoomForgeAgent node.exe roomforge-wake.mjs`).
+Or wrap with **NSSM** (`nssm install RoomForgeAgent node.exe roomforge-connect.mjs`).
 
 ### macOS (`launchd`)
 1. Copy plist:

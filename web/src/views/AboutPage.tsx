@@ -11,7 +11,7 @@ import {
 } from '../components/Icons';
 
 const FACTS = [
-  ['Interface', 'React 19 + Vite'],
+  ['Interface', 'React 19 + Next.js'],
   ['API', 'Node + Express'],
   ['Realtime', 'One WebSocket hub'],
   ['Storage', 'SQLite via node:sqlite'],
@@ -120,8 +120,8 @@ export function AboutPage() {
                 </div>
               ))}
               <p className="about-facts-note">
-                The production build is a single Node process serving the API, the WebSocket hub,
-                and the static web app.
+                The production build is a Next.js server that proxies API and WebSocket traffic
+                to the Express process.
               </p>
             </aside>
           </div>

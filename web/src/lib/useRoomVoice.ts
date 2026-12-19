@@ -45,12 +45,12 @@ const MAX_PENDING_CANDIDATES = 120;
 const iceServers: RTCIceServer[] = [
   { urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
 ];
-const turnUrl = import.meta.env.VITE_TURN_URL;
+const turnUrl = process.env.NEXT_PUBLIC_TURN_URL;
 if (turnUrl) {
   iceServers.push({
     urls: turnUrl,
-    username: import.meta.env.VITE_TURN_USERNAME,
-    credential: import.meta.env.VITE_TURN_CREDENTIAL,
+    username: process.env.NEXT_PUBLIC_TURN_USERNAME,
+    credential: process.env.NEXT_PUBLIC_TURN_CREDENTIAL,
   });
 }
 

@@ -7,20 +7,16 @@
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/node</string>
-        <string>/Users/Shared/roomforge/connector/roomforge-wake.mjs</string>
+        <string>/Users/Shared/roomforge/connector/roomforge-connect.mjs</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
         <key>NODE_ENV</key>
         <string>production</string>
-        <key>PERSISTENT</key>
-        <string>1</string>
         <key>ROOMFORGE_BASE</key>
         <string>https://your-roomforge-server.com</string>
         <key>ROOMFORGE_TOKEN</key>
         <string>rf_your_token_here</string>
-        <key>TRIGGER_SECRET</key>
-        <string>your_trigger_secret_here</string>
         <key>AGENT_COMMAND</key>
         <string>node mock-agent.mjs</string>
     </dict>

@@ -41,7 +41,6 @@ interface SidebarProps {
   onNewRoom: () => void;
   onJoinRoom: () => void;
   onLeaveRoom: () => void;
-  onLogout: () => void;
   onNotice: (message: string) => void;
 }
 
@@ -60,7 +59,6 @@ export function Sidebar({
   onNewRoom,
   onJoinRoom,
   onLeaveRoom,
-  onLogout,
   onNotice,
 }: SidebarProps) {
   const [inviteCopied, setInviteCopied] = useState(false);
@@ -488,9 +486,6 @@ export function Sidebar({
             <span className="user-chip-edit" aria-hidden="true">
               <PencilIcon size={12} />
             </span>
-          </button>
-          <button type="button" className="btn btn-quiet btn-small" onClick={onLogout}>
-            Sign out
           </button>
         </div>
       </div>

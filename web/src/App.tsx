@@ -110,6 +110,7 @@ export default function App({ initialCode }: AppProps = {}) {
 
   const socketRef = useRef<WebSocket | null>(null);
   const activeIdRef = useRef<string | null>(null);
+  const realModeRef = useRef(false);
   const roomsRef = useRef<RoomSummary[]>([]);
   const roomStateRef = useRef<RoomState | null>(null);
   const lastMarkedRef = useRef(0);
@@ -724,17 +725,24 @@ export default function App({ initialCode }: AppProps = {}) {
     const openSocket = () => {
       if (disposed) return;
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      socket = new WebSocket(`${protocol}://${window.location.host}/ws`);
-      socketRef.current = socket;
+      const current = new WebSocket(`${protocol}://${window.location.host}/ws`);
+      socket = current;
+      socketRef.current = current;
 
-      socket.onopen = () => {
+      current.onopen = () => {
         setConnected(true);
-        setActiveSocket(socket);
+        setActiveSocket(current);
         const id = activeIdRef.current;
-        if (id) socket?.send(JSON.stringify({ type: 'room.join', roomId: id }));
+        if (id) current.send(JSON.stringify({ type: 'room.join', roomId: id }));
+        // Real Mode is a per-socket subscription. A reconnect creates a new
+        // socket, so re-enter after the room join or live positions would go
+        // silent until this client happens to move.
+        if (id && realModeRef.current) {
+          current.send(JSON.stringify({ type: 'real.enter', roomId: id }));
+        }
       };
 
-      socket.onmessage = (event) => {
+      current.onmessage = (event) => {
         try {
           applyEvent(JSON.parse(String(event.data)) as Record<string, any>);
         } catch {
@@ -742,14 +750,18 @@ export default function App({ initialCode }: AppProps = {}) {
         }
       };
 
-      socket.onclose = () => {
+      // A superseded socket (StrictMode's mount -> unmount -> mount) closes after
+      // its replacement is installed; it must not clear the refs that belong to
+      // the live socket, or the room join below is skipped and realtime dies.
+      current.onclose = () => {
+        if (socketRef.current !== current) return;
         setConnected(false);
         setActiveSocket(null);
         socketRef.current = null;
         if (!disposed) retryTimer = setTimeout(openSocket, 1600);
       };
 
-      socket.onerror = () => {
+      current.onerror = () => {
         // close handler schedules a retry
       };
     };
@@ -905,6 +917,22 @@ export default function App({ initialCode }: AppProps = {}) {
       if (!roomId) return;
       await api.deleteTask(roomId, taskId);
       await refreshIfOffline(roomId);
+    },
+
+    enterRealMode() {
+      realModeRef.current = true;
+      const roomId = activeIdRef.current;
+      const socket = socketRef.current;
+      if (!roomId || socket?.readyState !== WebSocket.OPEN) return;
+      socket.send(JSON.stringify({ type: 'real.enter', roomId }));
+    },
+
+    leaveRealMode() {
+      realModeRef.current = false;
+      const roomId = activeIdRef.current;
+      const socket = socketRef.current;
+      if (!roomId || socket?.readyState !== WebSocket.OPEN) return;
+      socket.send(JSON.stringify({ type: 'real.leave', roomId }));
     },
 
     moveInRealMode(input: {
@@ -1346,10 +1374,6 @@ export default function App({ initialCode }: AppProps = {}) {
           setNavOpen(false);
           void actions.leaveRoom();
         }}
-        onLogout={() => {
-          handleLogout();
-          window.location.assign('/');
-        }}
         onNotice={showNotice}
       />
       {navOpen ? (
@@ -1395,6 +1419,7 @@ export default function App({ initialCode }: AppProps = {}) {
             socket={activeSocket}
             navOpen={navOpen}
             onOpenNav={() => setNavOpen(true)}
+            onOpenProfile={() => setProfileOpen(true)}
             onOpenMemberProfile={openMemberProfile}
             panelRequest={panelRequest}
             lastRealWave={lastRealWave}
@@ -1580,6 +1605,10 @@ export default function App({ initialCode }: AppProps = {}) {
           onClose={() => setProfileOpen(false)}
           onSaved={handleProfileSaved}
           onNotice={showNotice}
+          onLogout={() => {
+            handleLogout();
+            window.location.assign('/');
+          }}
         />
       ) : null}
 

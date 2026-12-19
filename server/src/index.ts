@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import http from 'node:http';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
@@ -47,7 +46,14 @@ app.use((_req, res, next) => {
 
 /* Behind one reverse proxy, trust its X-Forwarded-For so rate limits see the client. */
 if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
-const requestMetrics = { startedAt: new Date().toISOString(), total: 0, errors: 0 };
+const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS ?? 1000);
+const requestMetrics = {
+  startedAt: new Date().toISOString(),
+  total: 0,
+  errors: 0,
+  slow: 0,
+  routes: new Map<string, { count: number; errors: number; totalMs: number; maxMs: number }>(),
+};
 
 app.use((req, res, next) => {
   if (!req.path.startsWith('/api')) {
@@ -68,9 +74,17 @@ app.use((req, res, next) => {
       ? `${req.baseUrl}${Array.isArray(route) ? route.join('|') : route}`
       : 'unmatched';
     const durationMs = Math.round((Number(process.hrtime.bigint() - started) / 1e6) * 10) / 10;
+    const slow = durationMs >= SLOW_REQUEST_MS;
+    if (slow) requestMetrics.slow += 1;
+    const stats = requestMetrics.routes.get(label) ?? { count: 0, errors: 0, totalMs: 0, maxMs: 0 };
+    stats.count += 1;
+    if (res.statusCode >= 500) stats.errors += 1;
+    stats.totalMs += durationMs;
+    stats.maxMs = Math.max(stats.maxMs, durationMs);
+    requestMetrics.routes.set(label, stats);
     console.log(
       JSON.stringify({
-        level: 'info',
+        level: res.statusCode >= 500 ? 'error' : slow ? 'warn' : 'info',
         msg: 'http.request',
         requestId,
         method: req.method,
@@ -119,7 +133,21 @@ app.get('/api/metrics', (req, res) => {
     ok: healthy,
     uptime: Math.round(process.uptime()),
     startedAt: requestMetrics.startedAt,
-    requests: { total: requestMetrics.total, errors: requestMetrics.errors },
+    requests: {
+      total: requestMetrics.total,
+      errors: requestMetrics.errors,
+      slow: requestMetrics.slow,
+      routes: [...requestMetrics.routes.entries()]
+        .sort((left, right) => right[1].count - left[1].count)
+        .slice(0, 20)
+        .map(([route, stats]) => ({
+          route,
+          count: stats.count,
+          errors: stats.errors,
+          avgMs: Math.round((stats.totalMs / stats.count) * 10) / 10,
+          maxMs: stats.maxMs,
+        })),
+    },
     memoryRssMb: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
     trigger,
   });
@@ -127,17 +155,23 @@ app.get('/api/metrics', (req, res) => {
 
 app.use('/api', apiRouter);
 
-const webDist = resolve(here, '../../web/dist');
-if (existsSync(webDist)) {
-  app.use(express.static(webDist));
-  app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/api') || req.path.startsWith('/ws')) {
-      next();
-      return;
-    }
-    res.sendFile(join(webDist, 'index.html'));
+/* Connection scripts for remote agents: plain downloads, no repo or npm install. */
+const agentScripts: Record<string, string> = {
+  'connect.mjs': 'roomforge-connect.mjs',
+  'wake.mjs': 'roomforge-wake.mjs',
+};
+app.get('/agent/:script', (req, res) => {
+  const file = agentScripts[req.params.script];
+  if (!file) {
+    res.status(404).json({ error: 'Not found' });
+    return;
+  }
+  res.type('text/javascript; charset=utf-8');
+  res.set('Cache-Control', 'public, max-age=300');
+  res.sendFile(join(here, '../../connector', file), (error) => {
+    if (error && !res.headersSent) res.status(404).json({ error: 'Not found' });
   });
-}
+});
 
 app.use((_req, res) => {
   res.status(404).json({ error: 'Not found' });
@@ -170,6 +204,13 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 const server = http.createServer(app);
+/* Bound idle/slow clients and malformed-header floods. A proxy in front should
+ * use a shorter idle timeout so its pooled sockets are never the ones closed. */
+server.requestTimeout = 30_000;
+server.headersTimeout = 15_000;
+server.keepAliveTimeout = 65_000;
+server.maxHeadersCount = 100;
+server.maxRequestsPerSocket = 1_000;
 const closeHub = attachHub(server);
 startTriggerWorkers();
 startMaintenance();

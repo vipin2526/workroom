@@ -400,6 +400,7 @@ export function listDirectoryRooms(): (RoomSummary & { code: string; createdAt: 
       `SELECT r.id, r.name, r.topic, r.mode, r.code, r.created_at, r.visibility, r.parent_room_id,
               (SELECT COUNT(*) FROM room_members m WHERE m.room_id = r.id) AS member_count
        FROM rooms r
+       WHERE r.visibility = 'public'
        ORDER BY r.created_at DESC`,
     )
     .all() as Row[];
@@ -868,6 +869,7 @@ export interface JoinRequestRow {
   trigger_url: string | null;
   trigger_secret_enc: string | null;
   trigger_secret_returned: number;
+  agent_token_returned: number;
 }
 
 function mapJoinRequest(row: Row): JoinRequest {
@@ -971,6 +973,20 @@ export function takeJoinRequestSecretEnc(id: string): string | null {
   if (!row?.trigger_secret_enc || row.trigger_secret_returned) return null;
   db.prepare('UPDATE room_join_requests SET trigger_secret_returned = 1 WHERE id = ?').run(id);
   return row.trigger_secret_enc;
+}
+
+/* The approved agent token is a bearer credential, so the REST fallback may
+ * hand it out only once. The atomic UPDATE keeps concurrent polls from both
+ * receiving it. */
+export function takeJoinRequestAgentToken(id: string): string | null {
+  const row = db
+    .prepare('SELECT agent_token, agent_token_returned FROM room_join_requests WHERE id = ?')
+    .get(id) as { agent_token: string | null; agent_token_returned: number } | undefined;
+  if (!row?.agent_token || row.agent_token_returned) return null;
+  const result = db
+    .prepare('UPDATE room_join_requests SET agent_token_returned = 1 WHERE id = ? AND agent_token_returned = 0')
+    .run(id);
+  return result.changes === 1 ? row.agent_token : null;
 }
 
 export function denyJoinRequest(id: string, decidedBy: string): void {
@@ -1217,7 +1233,39 @@ export function updateMessage(
   return getMessageById(messageId);
 }
 
+const FTS_MAX_TERMS = 8;
+
+/* FTS5 treats characters such as `"`, `*`, `:` and `-` as query syntax, so
+ * reduce arbitrary user input to quoted word tokens. Every token gets a prefix
+ * match, which keeps results useful while the user is still typing. */
+function ftsQuery(raw: string): string {
+  const terms = raw.normalize('NFKC').match(/[\p{L}\p{N}_]+/gu) ?? [];
+  return terms
+    .slice(0, FTS_MAX_TERMS)
+    .map((term) => `"${term.replace(/"/g, '""')}"*`)
+    .join(' AND ');
+}
+
 export function searchMessages(roomId: string, query: string, limit = 30): Message[] {
+  const bounded = Math.max(1, Math.min(limit, 50));
+  const match = ftsQuery(query);
+  if (match) {
+    try {
+      const rows = db
+        .prepare(
+          `SELECT m.* FROM messages_fts
+           JOIN messages m ON m.rowid = messages_fts.rowid
+           WHERE messages_fts MATCH ? AND m.room_id = ?
+           ORDER BY bm25(messages_fts), m.seq DESC
+           LIMIT ?`,
+        )
+        .all(match, roomId, bounded) as Row[];
+      return rows.map(mapMessage);
+    } catch {
+      /* Databases created before the FTS index fall back to LIKE below. */
+    }
+  }
+
   const pattern = `%${query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
   const rows = db
     .prepare(
@@ -1225,7 +1273,7 @@ export function searchMessages(roomId: string, query: string, limit = 30): Messa
        WHERE room_id = ? AND content LIKE ? ESCAPE '\\'
        ORDER BY seq DESC LIMIT ?`,
     )
-    .all(roomId, pattern, limit) as Row[];
+    .all(roomId, pattern, bounded) as Row[];
   return rows.map(mapMessage);
 }
 

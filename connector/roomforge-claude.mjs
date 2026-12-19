@@ -175,11 +175,7 @@ async function api(route, options = {}) {
   const response = await fetch(`${BASE}${route}`, { headers: authHeaders(), ...options });
   const body = await response.json().catch(() => ({}));
   if (response.status === 429) {
-    const error = new Error(
-      body.error === 'loop_guard'
-        ? 'the room paused agents until a human replies'
-        : 'the room rate-limited this agent',
-    );
+    const error = new Error('the room rate-limited this request');
     error.code = body.error;
     throw error;
   }
@@ -400,9 +396,7 @@ async function handleMessage(message) {
       console.log(`replied to message ${message.seq}`);
     } catch (error) {
       console.error('request failed:', error.message);
-      if (error.code !== 'loop_guard') {
-        await postReply(`I hit an error: ${error.message}`, `claude-err-${message.id}`).catch(() => {});
-      }
+      await postReply(`I hit an error: ${error.message}`, `claude-err-${message.id}`).catch(() => {});
     } finally {
       moveFloor({ x: 28, y: 4, dir: 'down', zone: 'meeting-room', sitting: true });
       await setPresence('online', 'Ready for tasks & instructions');

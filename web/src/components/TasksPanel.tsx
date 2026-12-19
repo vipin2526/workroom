@@ -337,9 +337,12 @@ export function TasksPanel({
                   (member) => member.type === task.assigneeType && member.id === task.assigneeId,
                 );
                 return (
-                  <article className={`task-card tone-${meta.tone}`} key={task.id}>
+                  <article className={`task-card tone-${meta.tone} ${task.status === 'doing' ? 'is-doing' : ''}`} key={task.id}>
                     <div className="task-card-head">
                       <span className={`task-dot ${meta.tone}`} />
+                      {task.status === 'doing' ? (
+                        <span className="task-spinner" role="status" aria-label="Task in progress" />
+                      ) : null}
                       <h4>{task.title}</h4>
                       {canManage ? (
                         <button
@@ -391,14 +394,28 @@ export function TasksPanel({
                       </p>
                     ) : null}
                     {(task.steps ?? []).length > 0 ? (
-                      <div className="task-steps-summary">
+                      <div className={`task-steps-summary ${task.status === 'doing' ? 'is-live' : ''}`}>
                         {(() => {
                           const doneCount = task.steps.filter((s) => s.status === 'done').length;
                           const activeIdx = task.steps.findIndex((s) => s.status === 'in_progress');
-                          return activeIdx >= 0
-                            ? `Step ${activeIdx + 1}/${task.steps.length} in progress · ${task.steps[activeIdx].title}`
-                            : `${doneCount}/${task.steps.length} steps completed`;
+                          return (
+                            <>
+                              {task.status === 'doing' ? (
+                                <span className="task-spinner" aria-hidden="true" />
+                              ) : null}
+                              <span>
+                                {activeIdx >= 0
+                                  ? `Step ${activeIdx + 1}/${task.steps.length} in progress · ${task.steps[activeIdx].title}`
+                                  : `${doneCount}/${task.steps.length} steps completed`}
+                              </span>
+                            </>
+                          );
                         })()}
+                      </div>
+                    ) : task.status === 'doing' ? (
+                      <div className="task-steps-summary is-live">
+                        <span className="task-spinner" aria-hidden="true" />
+                        <span>Working now</span>
                       </div>
                     ) : null}
                     {paths.length > 0 ? (

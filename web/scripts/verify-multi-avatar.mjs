@@ -13,14 +13,14 @@
  */
 
 import { spawn } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 
 const WebSocket = (await import('file:///C:/Users/balra/Desktop/roomforge/node_modules/ws/index.js')).default;
 
-const WEB_ORIGIN = 'http://localhost:5173';
+const WEB_ORIGIN = process.env.WEB_ORIGIN ?? 'http://localhost:3000';
 const CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const QA_EMAIL = 'qa.realmode+3011@example.com';
 const QA_PASSWORD = 'QaPassword!2026';
@@ -413,40 +413,168 @@ const STAGE_GEOMETRY_EXPR = `(() => {
   if (!layer || !canvas) return null;
   const stage = layer.getBoundingClientRect();
   const rect = canvas.getBoundingClientRect();
-  const iso = [1, 1.1, 1];
-  const len = Math.hypot(iso[0], iso[1], iso[2]);
-  const dir = iso.map((v) => v / len);
-  const f = dir.map((v) => -v);
-  const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
-  const normalize = (v) => { const n = Math.hypot(v[0], v[1], v[2]) || 1; return v.map((c) => c / n); };
-  const r = normalize(cross(f, [0, 1, 0]));
-  const u = cross(r, f);
+  // The app owns the zoom factor (RealModeView state, shown as a percentage).
+  const zoomButton = document.querySelector('.rm-zoom-group button[title="Reset zoom"]');
+  const zoomPercent = zoomButton ? Number.parseFloat(zoomButton.textContent || '') : 100;
   return {
     stage: { left: stage.left, top: stage.top, width: stage.width, height: stage.height },
     canvas: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
-    zoom: Math.max(8, Math.min(rect.width / 46, rect.height / 30)),
-    upY: u[1],
-    dir,
+    zoomProp: Number.isFinite(zoomPercent) ? zoomPercent / 100 : 1,
   };
 })()`;
 
-function projectPoint(geometry, point) {
-  const { canvas, zoom, dir } = geometry;
-  const f = dir.map((v) => -v);
-  const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
-  const normalize = (v) => { const n = Math.hypot(v[0], v[1], v[2]) || 1; return v.map((c) => c / n); };
-  const r = normalize(cross(f, [0, 1, 0]));
-  const u = cross(r, f);
-  const camPos = [18 + dir[0] * 60, dir[1] * 60, 12 + dir[2] * 60];
-  const d = [point[0] - camPos[0], point[1] - camPos[1], point[2] - camPos[2]];
-  const viewX = d[0]*r[0] + d[1]*r[1] + d[2]*r[2];
-  const viewY = d[0]*u[0] + d[1]*u[1] + d[2]*u[2];
-  const ndcX = (viewX * zoom) / (canvas.width / 2);
-  const ndcY = (viewY * zoom) / (canvas.height / 2);
+/* ------------------------ app camera model (derived) ---------------------- */
+
+// Every constant the projection depends on is read out of the app source at
+// startup, so this harness cannot drift from Real3DScene.tsx / Avatar3D.tsx /
+// realMap.ts. If a value is renamed or removed, loadAppModel throws loudly
+// instead of silently projecting with a stale guess.
+const APP_SRC = new URL('../src/', import.meta.url);
+
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross3 = (a, b) => [
+  a[1] * b[2] - a[2] * b[1],
+  a[2] * b[0] - a[0] * b[2],
+  a[0] * b[1] - a[1] * b[0],
+];
+const normalize3 = (v) => {
+  const length = Math.hypot(v[0], v[1], v[2]) || 1;
+  return v.map((value) => value / length);
+};
+
+function pickNumbers(source, pattern, label, expected) {
+  const match = pattern.exec(source);
+  if (!match) throw new Error(`harness: could not read ${label} (${pattern}) from app source`);
+  const values = match
+    .slice(1)
+    .flatMap((group) => group.split(','))
+    .map((value) => Number.parseFloat(value));
+  if (values.length !== expected || values.some((value) => !Number.isFinite(value))) {
+    throw new Error(`harness: unreadable ${label}: ${JSON.stringify(match.slice(1))}`);
+  }
+  return values;
+}
+
+const pickNumber = (source, pattern, label) => pickNumbers(source, pattern, label, 1)[0];
+
+async function loadAppModel() {
+  const [scene, avatar, map] = await Promise.all([
+    readFile(new URL('components/real3d/Real3DScene.tsx', APP_SRC), 'utf8'),
+    readFile(new URL('components/real3d/Avatar3D.tsx', APP_SRC), 'utf8'),
+    readFile(new URL('lib/realMap.ts', APP_SRC), 'utf8'),
+  ]);
+
+  // Real3DScene.tsx: CameraRig — position, lookAt target and ortho frustum.
+  const viewDir = pickNumbers(scene, /const VIEW_DIR = new THREE\.Vector3\(([^)]*)\)/, 'VIEW_DIR', 3);
+  const [fitWidth, fitHeight] = pickNumbers(
+    scene,
+    /Math\.min\(size\.width \/ ([\d.]+), size\.height \/ ([\d.]+)\)/,
+    'orthographic fit divisor',
+    2,
+  );
+  const minZoom = pickNumber(scene, /Math\.max\((\d+(?:\.\d+)?), fit \* zoom\)/, 'orthographic min zoom');
+  const cameraDistance = pickNumber(scene, /VIEW_DIR\.x \* (\d+(?:\.\d+)?)/, 'camera distance');
+  const clickPlaneY = pickNumber(
+    scene,
+    /position=\{\[CENTER_X, (\d+(?:\.\d+)?), CENTER_Z\]\}/,
+    'ClickPlane height',
+  );
+
+  const mapCols = pickNumber(map, /export const MAP_COLS = (\d+);/, 'MAP_COLS');
+  const mapRows = pickNumber(map, /export const MAP_ROWS = (\d+);/, 'MAP_ROWS');
+  // First mission board in the file belongs to the Main HQ lobby used below.
+  const [boardX, boardY, boardW, boardH] = pickNumbers(
+    map,
+    /kind: 'mission-board', x: (\d+), y: (\d+), w: (\d+), h: (\d+)/,
+    'Main HQ mission board',
+    4,
+  );
+
+  // Avatar3D.tsx: body/label proportions inside the scaled avatar group.
+  const floorY = pickNumber(avatar, /const FLOOR_Y = (\d+(?:\.\d+)?);/, 'FLOOR_Y');
+  const avatarScale = pickNumber(avatar, /const AVATAR_SCALE = (\d+(?:\.\d+)?);/, 'AVATAR_SCALE');
+  const torsoY = pickNumber(avatar, /const TORSO_Y = (\d+(?:\.\d+)?);/, 'TORSO_Y');
+  const headY = pickNumber(avatar, /const HEAD_Y = (\d+(?:\.\d+)?);/, 'HEAD_Y');
+  const labelY = pickNumber(avatar, /const LABEL_Y = (\d+(?:\.\d+)?);/, 'LABEL_Y');
+
   return {
-    x: canvas.left + (ndcX * 0.5 + 0.5) * canvas.width,
-    y: canvas.top + (1 - (ndcY * 0.5 + 0.5)) * canvas.height,
+    viewDir,
+    fitWidth,
+    fitHeight,
+    minZoom,
+    cameraDistance,
+    clickPlaneY,
+    center: [mapCols / 2, 0, mapRows / 2],
+    map: { cols: mapCols, rows: mapRows },
+    missionBoard: { x: boardX, y: boardY, w: boardW, h: boardH },
+    floorY,
+    avatarScale,
+    torsoY,
+    headY,
+    labelY,
   };
+}
+
+const APP = await loadAppModel();
+
+/** Orthographic camera frame: basis, zoom and eye position, exactly as CameraRig sets it. */
+function buildGeometry(probe) {
+  if (!probe) throw new Error('harness: 3D label layer / canvas probe returned null');
+  const { stage, canvas, zoomProp } = probe;
+  const dir = normalize3(APP.viewDir);
+  const forward = dir.map((value) => -value);
+  // three.js lookAt with world up (0,1,0): x = normalize(up × z), y = z × x.
+  const right = normalize3(cross3(forward, [0, 1, 0]));
+  const up = cross3(right, forward);
+  const fit = Math.min(canvas.width / APP.fitWidth, canvas.height / APP.fitHeight);
+  const zoom = Math.max(APP.minZoom, fit * zoomProp);
+  const camPos = [
+    APP.center[0] + dir[0] * APP.cameraDistance,
+    dir[1] * APP.cameraDistance,
+    APP.center[2] + dir[2] * APP.cameraDistance,
+  ];
+  return { stage, canvas, zoom, zoomProp, right, up, camPos };
+}
+
+async function probeGeometry(page) {
+  return buildGeometry(await page.evaluate(STAGE_GEOMETRY_EXPR));
+}
+
+/** World point -> viewport CSS pixel (R3F's ortho frustum is sized in CSS pixels). */
+function projectPoint(geometry, point) {
+  const { canvas, zoom, right, up, camPos } = geometry;
+  const delta = [point[0] - camPos[0], point[1] - camPos[1], point[2] - camPos[2]];
+  const viewX = dot3(delta, right);
+  const viewY = dot3(delta, up);
+  return {
+    x: canvas.left + (viewX * zoom / canvas.width + 0.5) * canvas.width,
+    y: canvas.top + (0.5 - (viewY * zoom) / canvas.height) * canvas.height,
+  };
+}
+
+/** <Html position={[0, LABEL_Y, 0]}> inside the avatar group (scaled, floor offset). */
+function labelAnchor(capsule) {
+  return [capsule.x, APP.floorY + APP.labelY * APP.avatarScale, capsule.z];
+}
+
+function torsoPoint(capsule) {
+  return [capsule.x, APP.floorY + APP.torsoY * APP.avatarScale, capsule.z];
+}
+
+function headPoint(capsule) {
+  return [capsule.x, APP.floorY + APP.headY * APP.avatarScale, capsule.z];
+}
+
+/** Polls an expression until truthy; keeps the last value so callers can report it. */
+async function waitForValue(page, expression, timeoutMs = 2000, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await page.evaluate(expression);
+    if (last) return last;
+    await sleep(intervalMs);
+  }
+  return last;
 }
 
 /* -------------------------------- harness -------------------------------- */
@@ -510,25 +638,41 @@ function nameMatch(labels, name) {
   return labels.find((label) => label.name === name || label.text.includes(name)) ?? null;
 }
 
-/** Pair a label transform with the capsule whose projected label anchor matches it. */
-function nearestCapsuleForLabel(geometry, capsules, label) {
-  const target = { x: geometry.stage.left + label.x, y: geometry.stage.top + label.y };
-  let best = null;
-  for (const capsule of capsules) {
-    const predicted = projectPoint(geometry, [capsule.x, 0.08 + 1.5 * 1.18, capsule.z]);
-    const distance = Math.hypot(predicted.x - target.x, predicted.y - target.y);
-    if (!best || distance < best.distance) best = { capsule, distance };
-  }
-  return best;
-}
-
+/**
+ * Pair each label transform with the capsule whose projected label anchor
+ * matches it. Assignment is global and exclusive (closest pair first), so two
+ * labels can never be matched to the same capsule.
+ */
 function pairLabels(labels, capsules, geometry) {
-  return labels.map((label) => {
-    const match = label.x === null ? null : nearestCapsuleForLabel(geometry, capsules, label);
+  const candidates = [];
+  labels.forEach((label, labelIndex) => {
+    if (label.x === null || label.y === null) return;
+    const target = { x: geometry.stage.left + label.x, y: geometry.stage.top + label.y };
+    capsules.forEach((capsule, capsuleIndex) => {
+      const predicted = projectPoint(geometry, labelAnchor(capsule));
+      candidates.push({
+        labelIndex,
+        capsuleIndex,
+        distance: Math.hypot(predicted.x - target.x, predicted.y - target.y),
+      });
+    });
+  });
+  candidates.sort((a, b) => a.distance - b.distance);
+
+  const matched = new Map();
+  const claimedCapsules = new Set();
+  for (const candidate of candidates) {
+    if (matched.has(candidate.labelIndex) || claimedCapsules.has(candidate.capsuleIndex)) continue;
+    matched.set(candidate.labelIndex, candidate);
+    claimedCapsules.add(candidate.capsuleIndex);
+  }
+
+  return labels.map((label, labelIndex) => {
+    const match = matched.get(labelIndex) ?? null;
     return {
       name: label.name,
       label,
-      capsule: match ? match.capsule : null,
+      capsule: match ? capsules[match.capsuleIndex] : null,
       distance: match ? match.distance : Infinity,
     };
   });
@@ -632,7 +776,12 @@ async function main() {
     await page2.blurActive();
 
     // ---- Check 1: two capsules
-    const geometry = await page1.evaluate(STAGE_GEOMETRY_EXPR);
+    let geometry = await probeGeometry(page1);
+    page1.log(
+      `camera: dir (${APP.viewDir.map((value) => value.toFixed(2)).join(', ')}), ` +
+        `zoom ${geometry.zoom.toFixed(2)} for canvas ${geometry.canvas.width}x${geometry.canvas.height} ` +
+        `(fit ${APP.fitWidth}/${APP.fitHeight}, app zoom ${geometry.zoomProp})`,
+    );
     const expectedNames = [qaName, secondUser.user.name];
     let capsuleCount = 0;
     try {
@@ -763,14 +912,17 @@ async function main() {
     // ---- Check 4: click second avatar -> person card
     await closeVisiblePanels(page1);
     await sleep(500);
+    // Re-read the stage/canvas frame before hit-testing so a layout change
+    // (panel open, resize) can never leave the click maths on a stale camera.
+    geometry = await probeGeometry(page1);
     const clickSnapshot = (await readSettled(page1, expectedNames, geometry, 30000)) ?? settled;
     settled = clickSnapshot;
     const secondPair = settled?.pairs.find((pair) => pair.name === secondUser.user.name) ?? null;
     const clickTargets = [];
     if (secondPair?.capsule) {
-      const torso = projectPoint(geometry, [secondPair.capsule.x, 0.08 + 0.45 * 1.18, secondPair.capsule.z]);
+      const torso = projectPoint(geometry, torsoPoint(secondPair.capsule));
       clickTargets.push(torso);
-      clickTargets.push(projectPoint(geometry, [secondPair.capsule.x, 0.08 + 0.93 * 1.18, secondPair.capsule.z]));
+      clickTargets.push(projectPoint(geometry, headPoint(secondPair.capsule)));
       for (const [dx, dy] of [[0, 0], [7, 0], [-7, 0], [0, 8], [0, -8], [12, 0], [-12, 0], [0, 14], [0, -14]]) {
         clickTargets.push({ x: torso.x + dx, y: torso.y + dy });
       }
@@ -787,7 +939,8 @@ async function main() {
     for (const point of clickTargets) {
       await page1.clickAt(point.x, point.y);
       attempted.push([Math.round(point.x), Math.round(point.y)]);
-      const card = await page1.evaluate(cardExpr);
+      // The card is React state; wait for it instead of racing a single read.
+      const card = await waitForValue(page1, cardExpr, 1500);
       if (card && card.label === secondUser.user.name) {
         personCard = card;
         break;
@@ -813,22 +966,36 @@ async function main() {
     // ---- Check 5: prop click -> inspector + walk toward prop
     await closeVisiblePanels(page1);
     await sleep(400);
+    geometry = await probeGeometry(page1);
     const prePropSnapshot = (await readSettled(page1, expectedNames, geometry, 30000)) ?? settled;
     settled = prePropSnapshot;
     const selfPre = settled?.pairs.find((pair) => pair.name === qaName)?.capsule ?? null;
 
-    const boardPoint = projectPoint(geometry, [6.5, 1.1, 2.5]);
+    // Prop clicks resolve through the invisible ClickPlane: the app hit-tests
+    // propAt(event.point.x, event.point.z) on the floor plane, so the click
+    // target is the prop tile centre *on that plane*, not the rendered surface
+    // height of the board (which would land the floor hit one tile behind).
+    const boardCenter = [
+      APP.missionBoard.x + APP.missionBoard.w / 2,
+      APP.clickPlaneY,
+      APP.missionBoard.y + APP.missionBoard.h / 2,
+    ];
+    const boardPoint = projectPoint(geometry, boardCenter);
     let inspector = null;
     const propTried = [];
     for (const [dx, dy] of [[0, 0], [0, 8], [0, -8], [10, 0], [-10, 0], [0, 16], [0, -16], [18, 0], [-18, 0], [0, 24]]) {
       await page1.clickAt(boardPoint.x + dx, boardPoint.y + dy);
       propTried.push([dx, dy]);
-      inspector = await page1.evaluate(`(() => {
-        const el = document.querySelector('.rm-inspector');
-        if (!el) return null;
-        const heading = el.querySelector('.rm-inspector-head strong');
-        return { title: heading ? heading.textContent.trim() : '' };
-      })()`);
+      inspector = await waitForValue(
+        page1,
+        `(() => {
+          const el = document.querySelector('.rm-inspector');
+          if (!el) return null;
+          const heading = el.querySelector('.rm-inspector-head strong');
+          return { title: heading ? heading.textContent.trim() : '' };
+        })()`,
+        1500,
+      );
       if (inspector && /mission board/i.test(inspector.title)) break;
       if (inspector) inspector = null;
     }
@@ -842,10 +1009,17 @@ async function main() {
     check('prop click clears the person card', personCleared);
     if (inspector) await page1.screenshot('05-mission-board');
 
+    // handle3DPropClick() walks to (prop.x + floor(w/2), min(rows-2, prop.y+h));
+    // an avatar's world position is tile + 0.5 on both axes.
+    const standTileX = APP.missionBoard.x + Math.floor(APP.missionBoard.w / 2);
+    const standTileZ = Math.min(APP.map.rows - 2, APP.missionBoard.y + APP.missionBoard.h);
+    const standX = standTileX + 0.5;
+    const standZ = standTileZ + 0.5;
+
     // Track the self avatar by re-pairing its label every poll so a capsule
     // that changes identity mid-walk cannot fool the distance check.
     let selfAfterProp = selfPre;
-    const distBefore = selfPre ? Math.hypot(selfPre.x - 6.5, selfPre.z - 3.5) : Infinity;
+    const distBefore = selfPre ? Math.hypot(selfPre.x - standX, selfPre.z - standZ) : Infinity;
     let bestDist = distBefore;
     const walkDeadline = Date.now() + 40000;
     while (Date.now() < walkDeadline) {
@@ -854,14 +1028,14 @@ async function main() {
         const pair = pairLabels(snapshot.labels, snapshot.capsules, geometry).find((entry) => entry.name === qaName);
         if (pair?.capsule) {
           selfAfterProp = pair.capsule;
-          bestDist = Math.min(bestDist, Math.hypot(pair.capsule.x - 6.5, pair.capsule.z - 3.5));
+          bestDist = Math.min(bestDist, Math.hypot(pair.capsule.x - standX, pair.capsule.z - standZ));
           if (bestDist < distBefore - 1.5) break;
         }
       }
       await sleep(600);
     }
     check(
-      'avatar walks toward the clicked prop (stand tile 6,3)',
+      `avatar walks toward the clicked prop (stand tile ${standTileX},${standTileZ})`,
       bestDist < distBefore - 1.0,
       `distance ${distBefore.toFixed(2)} -> ${bestDist.toFixed(2)} tiles`,
       `self capsule ${selfPre ? `(${selfPre.x.toFixed(2)}, ${selfPre.z.toFixed(2)})` : 'n/a'} latest ${selfAfterProp ? `(${selfAfterProp.x.toFixed(2)}, ${selfAfterProp.z.toFixed(2)})` : 'n/a'}`,

@@ -607,6 +607,8 @@ export interface RoomActions {
   updateTask(taskId: string, patch: TaskPatch): Promise<void>;
   setTaskSteps(taskId: string, steps: TaskStepInput[], status?: TaskStatus): Promise<void>;
   deleteTask(taskId: string): Promise<void>;
+  enterRealMode(): void;
+  leaveRealMode(): void;
   moveInRealMode(input: {
     x: number;
     y: number;

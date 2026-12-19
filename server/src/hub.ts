@@ -28,6 +28,7 @@ interface Client {
   ws: WebSocket;
   principal: Principal;
   rooms: Set<string>;
+  realSubscriptions: Set<string>;
   alive: boolean;
 }
 
@@ -56,7 +57,6 @@ const presence = new Map<string, Map<string, LivePresence>>();
 const voiceRooms = new Map<string, Map<string, VoiceSession>>();
 const realRooms = new Map<string, Map<string, RealPosition>>();
 const agentSockets = new Map<string, WebSocket>();
-const pausedRooms = new Set<string>();
 const typingRooms = new Map<
   string,
   Map<string, { entry: TypingEntry; timer: ReturnType<typeof setTimeout> }>
@@ -78,7 +78,7 @@ const nowIso = () => new Date().toISOString();
 
 const MAX_BACKPRESSURE_BYTES = 1024 * 1024; // 1 MB limit to prevent slow/rogue clients from bloating server RAM
 
-function send(ws: WebSocket, payload: unknown): void {
+function sendRaw(ws: WebSocket, body: string): void {
   if (ws.readyState !== WebSocket.OPEN) return;
   if (ws.bufferedAmount > MAX_BACKPRESSURE_BYTES) {
     try {
@@ -89,7 +89,7 @@ function send(ws: WebSocket, payload: unknown): void {
     return;
   }
   try {
-    ws.send(JSON.stringify(payload));
+    ws.send(body);
   } catch {
     try {
       ws.terminate();
@@ -97,6 +97,10 @@ function send(ws: WebSocket, payload: unknown): void {
       // socket already gone
     }
   }
+}
+
+function send(ws: WebSocket, payload: unknown): void {
+  sendRaw(ws, JSON.stringify(payload));
 }
 
 function truncate(text: string, max = 90): string {
@@ -190,9 +194,17 @@ export function presenceList(roomId: string): PresenceEntry[] {
 export function broadcast(roomId: string, payload: Record<string, unknown>): void {
   const body = JSON.stringify({ roomId, ...payload });
   for (const client of clients.values()) {
-    if (client.rooms.has(roomId) && client.ws.readyState === WebSocket.OPEN) {
-      client.ws.send(body);
-    }
+    if (client.rooms.has(roomId)) sendRaw(client.ws, body);
+  }
+}
+
+/* Real Mode positions are high-frequency (up to ~13/sec per moving client), so
+ * they only go to sockets that opted in with `real.enter`. Chat-only clients and
+ * agents would otherwise drown in position updates they never render. */
+function broadcastReal(roomId: string, payload: Record<string, unknown>): void {
+  const body = JSON.stringify({ roomId, ...payload });
+  for (const client of clients.values()) {
+    if (client.realSubscriptions.has(roomId)) sendRaw(client.ws, body);
   }
 }
 
@@ -339,7 +351,6 @@ export function broadcastRoomDeleted(roomId: string): void {
   }
   presence.delete(roomId);
   realRooms.delete(roomId);
-  pausedRooms.delete(roomId);
   clearRoomTyping(roomId);
   for (const client of clients.values()) {
     if (client.ws.readyState !== WebSocket.OPEN) continue;
@@ -543,11 +554,8 @@ function markOfflineIfGone(roomId: string, principal: Principal): void {
 
 /* --------------------------- message pipeline ---------------------------- */
 
-const AGENT_MESSAGES_PER_MINUTE = 20;
 const USER_MESSAGES_PER_MINUTE = 60;
 const MESSAGE_RATE_WINDOW_MS = 60_000;
-const LOOP_WINDOW = 4;
-const agentMessageLimiter = new SlidingWindowLimiter(AGENT_MESSAGES_PER_MINUTE, MESSAGE_RATE_WINDOW_MS);
 const userMessageLimiter = new SlidingWindowLimiter(USER_MESSAGES_PER_MINUTE, MESSAGE_RATE_WINDOW_MS);
 
 function collectMentions(roomId: string, content: string, explicit: Mention[]): Mention[] {
@@ -568,30 +576,15 @@ function collectMentions(roomId: string, content: string, explicit: Mention[]): 
   return [...found.values()];
 }
 
+/* Agents post without limits. Only humans keep a light flood guard; message
+ * size and socket backpressure still bound resource use. */
 function enforceMessageRate(roomId: string, principal: Principal): void {
-  const limiter = principal.type === 'agent' ? agentMessageLimiter : userMessageLimiter;
-  const retryAfterSeconds = limiter.take(`${roomId}:${principal.type}:${principal.id}`);
+  if (principal.type === 'agent') return;
+  const retryAfterSeconds = userMessageLimiter.take(`${roomId}:${principal.type}:${principal.id}`);
   if (!retryAfterSeconds) return;
-  throw new HttpError(
-    429,
-    principal.type === 'agent'
-      ? 'rate_limited'
-      : 'You are sending messages too quickly. Try again in a moment.',
-    { retryAfterSeconds },
-  );
-}
-
-function enforceAgentSend(roomId: string): void {
-  if (pausedRooms.has(roomId)) throw new HttpError(429, 'loop_guard');
-
-  const last = store.latestMessages(roomId, LOOP_WINDOW);
-  if (last.length === LOOP_WINDOW && last.every((message) => message.senderType === 'agent')) {
-    pausedRooms.add(roomId);
-    const notice = store.insertSystemMessage(roomId, 'Agents paused until a human replies.');
-    broadcast(roomId, { type: 'message.new', message: notice });
-    broadcastUnread(roomId);
-    throw new HttpError(429, 'loop_guard');
-  }
+  throw new HttpError(429, 'You are sending messages too quickly. Try again in a moment.', {
+    retryAfterSeconds,
+  });
 }
 
 /* A live socket wins and never receives a trigger. A sleeping trigger-mode agent
@@ -627,7 +620,6 @@ export function createRoomMessage(input: CreateRoomMessageInput): { message: Mes
     if (existing) return { message: existing, duplicate: true };
   }
 
-  if (input.principal.type === 'agent') enforceAgentSend(input.roomId);
   enforceMessageRate(input.roomId, input.principal);
 
   const mentions = collectMentions(input.roomId, input.content, input.explicitMentions ?? []);
@@ -640,7 +632,6 @@ export function createRoomMessage(input: CreateRoomMessageInput): { message: Mes
     { mentions, clientMessageId },
   );
 
-  if (input.principal.type === 'user') pausedRooms.delete(input.roomId);
   clearTyping(input.roomId, input.principal);
   broadcast(input.roomId, { type: 'message.new', message });
   broadcastUnread(input.roomId);
@@ -657,8 +648,57 @@ export function createRoomMessage(input: CreateRoomMessageInput): { message: Mes
     broadcast(input.roomId, { type: 'activity.new', activity });
   }
 
+  if (input.kind === 'instruction') createInstructionTasks(input.roomId, message, input.principal);
   routeMentions(input.roomId, message);
   return { message, duplicate: false };
+}
+
+function instructionTaskTitle(content: string): string {
+  const cleaned = content
+    .replace(/@[\p{L}\p{N}_.-]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const text = cleaned || content.trim();
+  return text.length > 100 ? `${text.slice(0, 99)}…` : text || 'Instruction';
+}
+
+/* An instruction that names an agent is a job, not just chat: create a task so
+ * it lands in that agent's task panel, created by the person who asked. */
+function createInstructionTasks(roomId: string, message: Message, principal: Principal): void {
+  for (const mention of message.mentions) {
+    if (mention.type !== 'agent') continue;
+    const clientTaskId = `instr-${message.id}-${mention.id}`;
+    if (store.findTaskByClientId(roomId, principal.type, principal.id, clientTaskId)) continue;
+    let task: ReturnType<typeof store.createTask>;
+    try {
+      task = store.createTask(
+        roomId,
+        {
+          title: instructionTaskTitle(message.content),
+          description: `Assigned from room chat by ${principal.name}:\n\n${message.content}`.slice(0, 2000),
+          paths: '',
+          branch: '',
+          repoId: null,
+          assigneeType: 'agent',
+          assigneeId: mention.id,
+          clientTaskId,
+        },
+        principal,
+      );
+    } catch (error) {
+      if (store.findTaskByClientId(roomId, principal.type, principal.id, clientTaskId)) continue;
+      throw error;
+    }
+    const activity = store.logActivity(
+      roomId,
+      principal,
+      'task.created',
+      `${principal.name} assigned “${task.title}” to ${task.assigneeName}.`,
+      { taskId: task.id, messageId: message.id },
+    );
+    broadcast(roomId, { type: 'task.updated', task });
+    broadcast(roomId, { type: 'activity.new', activity });
+  }
 }
 
 /* First-class room notices (decisions, milestones) reuse the message pipeline so
@@ -761,7 +801,7 @@ function removeRealPosition(roomId: string, type: PrincipalType, id: string): vo
   const key = principalKey(type, id);
   if (!room.delete(key)) return;
   if (room.size === 0) realRooms.delete(roomId);
-  broadcast(roomId, { type: 'real.positions', positions: realPositionsList(roomId) });
+  broadcastReal(roomId, { type: 'real.positions', positions: realPositionsList(roomId) });
 }
 
 function handleRealMove(client: Client, payload: Record<string, unknown>): void {
@@ -805,7 +845,23 @@ function handleRealMove(client: Client, payload: Record<string, unknown>): void 
     updatedAt: nowIso(),
   };
   room.set(principalKey(client.principal.type, client.principal.id), position);
-  broadcast(roomId, { type: 'real.updated', position });
+  client.realSubscriptions.add(roomId);
+  broadcastReal(roomId, { type: 'real.updated', position });
+}
+
+function handleRealEnter(client: Client, payload: Record<string, unknown>): void {
+  const roomId = roomIdFor(client, payload);
+  const membership = store.getMembership(roomId, client.principal);
+  if (!membership) return;
+  client.rooms.add(roomId);
+  client.realSubscriptions.add(roomId);
+  ensureRealPosition(roomId, client.principal);
+  send(client.ws, { type: 'real.positions', roomId, positions: realPositionsList(roomId) });
+}
+
+function handleRealLeave(client: Client, payload: Record<string, unknown>): void {
+  const roomId = roomIdFor(client, payload);
+  client.realSubscriptions.delete(roomId);
 }
 
 function handleRealWave(client: Client, payload: Record<string, unknown>): void {
@@ -876,12 +932,13 @@ function handleJoin(client: Client, roomId: string): void {
   const state = buildRoomState(roomId, client.principal);
   if (state) send(client.ws, { type: 'room.state', roomId, state });
   broadcastPresence(roomId);
-  broadcast(roomId, { type: 'real.updated', position: pos });
+  broadcastReal(roomId, { type: 'real.updated', position: pos });
 }
 
 function handleLeave(client: Client, roomId: string): void {
   if (!client.rooms.has(roomId)) return;
   client.rooms.delete(roomId);
+  client.realSubscriptions.delete(roomId);
   clearTyping(roomId, client.principal);
   removeVoiceForSocket(client.ws, roomId);
   markOfflineIfGone(roomId, client.principal);
@@ -939,17 +996,37 @@ function handleMessageSend(client: Client, payload: Record<string, unknown>): vo
       send(client.ws, {
         type: 'error',
         error: error.message,
-        message:
-          error.message === 'loop_guard'
-            ? 'Agents are paused until a human replies.'
-            : client.principal.type === 'agent'
-              ? 'Agent message rate limit reached (20 per minute).'
-              : 'You are sending messages too quickly. Try again in a moment.',
+        message: 'You are sending messages too quickly. Try again in a moment.',
+        ...(error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
       });
       return;
     }
     send(client.ws, { type: 'error', message: 'Could not send the message.' });
   }
+}
+
+/* Socket-based catch-up: an agent asks for messages after its cursor instead of
+ * polling the REST history endpoint. */
+function handleMessagesAfter(client: Client, payload: Record<string, unknown>): void {
+  const roomId = roomIdFor(client, payload);
+  if (!roomId || !store.getMembership(roomId, client.principal)) {
+    send(client.ws, { type: 'error', message: 'You are not a member of that room.' });
+    return;
+  }
+  const rawAfter = Number(payload.afterSeq ?? 0);
+  const rawLimit = Number(payload.limit ?? 100);
+  const afterSeq = Number.isFinite(rawAfter) ? Math.max(0, Math.floor(rawAfter)) : 0;
+  const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 100;
+  const requestId =
+    typeof payload.requestId === 'string' ? payload.requestId.slice(0, 64) : undefined;
+  const messages = store.listMessagesAfter(roomId, afterSeq, limit);
+  send(client.ws, {
+    type: 'messages.page',
+    roomId,
+    messages,
+    hasMore: messages.length === limit,
+    ...(requestId ? { requestId } : {}),
+  });
 }
 
 function handlePresenceSet(client: Client, payload: Record<string, unknown>): void {
@@ -1117,6 +1194,9 @@ function handleClientMessage(client: Client, raw: RawData): void {
     case 'message.send':
       handleMessageSend(client, payload);
       break;
+    case 'messages.after':
+      handleMessagesAfter(client, payload);
+      break;
     case 'presence.set':
       handlePresenceSet(client, payload);
       break;
@@ -1134,6 +1214,12 @@ function handleClientMessage(client: Client, raw: RawData): void {
       break;
     case 'voice.leave':
       handleVoiceLeave(client, payload);
+      break;
+    case 'real.enter':
+      handleRealEnter(client, payload);
+      break;
+    case 'real.leave':
+      handleRealLeave(client, payload);
       break;
     case 'real.move':
       handleRealMove(client, payload);
@@ -1154,7 +1240,7 @@ function handleClientMessage(client: Client, raw: RawData): void {
 }
 
 function registerClient(ws: WebSocket, principal: Principal): Client {
-  const client: Client = { ws, principal, rooms: new Set(), alive: true };
+  const client: Client = { ws, principal, rooms: new Set(), realSubscriptions: new Set(), alive: true };
   clients.set(ws, client);
 
   const agentRoomId = principal.type === 'agent' ? store.getAgentRoom(principal.id) : undefined;
